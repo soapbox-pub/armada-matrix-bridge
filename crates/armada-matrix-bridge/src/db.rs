@@ -303,6 +303,25 @@ impl Db {
         Ok(())
     }
 
+    /// Matrix events an Armada author's rumors became, from Armada, oldest first.
+    pub async fn armada_messages_by_author(&self, cid: &str, author: &str, limit: i64) -> Result<Vec<MessageRow>> {
+        let rows = self
+            .all(
+                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE community_id = $1 AND author = $2 AND origin = 'armada' ORDER BY created_at LIMIT $3"),
+                &[&cid, &author, &limit],
+            )
+            .await?;
+        Ok(rows.iter().map(MessageRow::from).collect())
+    }
+
+    /// Reactions an Armada author made, mirrored to Matrix.
+    pub async fn armada_reactions_by_author(&self, cid: &str, author: &str, limit: i64) -> Result<Vec<ReactionRow>> {
+        let rows = self
+            .all(&format!("SELECT {REACTION_COLS} FROM reactions WHERE community_id = $1 AND author = $2 AND origin = 'armada' LIMIT $3"), &[&cid, &author, &limit])
+            .await?;
+        Ok(rows.iter().map(ReactionRow::from).collect())
+    }
+
     /// Matrix events whose Armada rumor has expired (CORD-08), oldest first.
     pub async fn expired_messages(&self, cid: &str, now: u64, limit: i64) -> Result<Vec<MessageRow>> {
         let rows = self

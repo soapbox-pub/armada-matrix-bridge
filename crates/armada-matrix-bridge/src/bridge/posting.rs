@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use concord::community::ChannelView;
 use concord::control::FoldedControl;
 use concord::delivery::{ParsedDelivery, access_delivery_admits, access_key_refuted, open_access_key, parse_delivery};
-use concord::kinds::Plane;
+use concord::kinds::{self, Plane};
 use concord::roles::perm;
 use concord::rumor::Rumor;
 use concord::stream::{StreamKey, open_plane_wrap};
@@ -179,24 +179,29 @@ impl Community {
     }
 
     /// Why a write of `kind` by `author` would not stand in this Channel, if
-    /// it wouldn't: in a restricted Channel without a writer key it would be
-    /// held from every reader; inside a Timeout, or with Send Messages denied,
-    /// it would be collapsed. Reactions and deletions stay at the read address,
-    /// judged by no ledger, except in a Locked Channel.
+    /// it wouldn't: every reader drops a banned author; in a restricted Channel
+    /// a write without a writer key is held (reactions and deletions only when
+    /// it is Locked); inside a Timeout, or without the bit the write needs, it
+    /// is collapsed or ignored.
     pub fn post_refusal(&mut self, channel: &ChannelView, author: &Keys, kind: u16) -> Option<PostRefused> {
         let pk = author.public_key().to_hex();
-        let locked = self.folded.restricting_ledger(&channel.id_hex).map(ledger_locked);
-        if !rides_writer_address(kind, locked.unwrap_or(false)) {
-            return None;
+        if self.folded.banned.contains(&pk) {
+            return Some(PostRefused { reason: "you are banned from the Armada community", channel_wide: false, awaiting: false });
         }
+        let locked = self.folded.restricting_ledger(&channel.id_hex).map(ledger_locked);
         // A writer posts at the writer address; the owner and a manager's posts
         // stand at the read address too (CORD-03 §1).
-        if locked.is_some() && !self.folded.manages_channels(&pk) && self.writer_for(&channel.id_hex, author, kind).is_none() {
+        if rides_writer_address(kind, locked.unwrap_or(false))
+            && locked.is_some()
+            && !self.folded.manages_channels(&pk)
+            && self.writer_for(&channel.id_hex, author, kind).is_none()
+        {
             return Some(unwritable(&self.folded, &channel.id_hex, &pk, kind, true, "the Armada channel is read-only: only its writers can post there"));
         }
-        // A Timeout is a moderator's word on Armada: posts inside it collapse
-        // there (CORD-04 §8), so a timed-out puppet isn't posted for.
-        if self.timeouts().get(&pk).is_some_and(|t| t.running(now_ms())) {
+        // A Timeout is a moderator's word on Armada: posts, edits and reactions
+        // inside it collapse there (CORD-04 §8), so a timed-out puppet's aren't
+        // sent. Deleting their own messages is still theirs to do.
+        if kind != kinds::DELETE && self.timeouts().get(&pk).is_some_and(|t| t.running(now_ms())) {
             return Some(PostRefused { reason: "you are timed out in the Armada community", channel_wide: false, awaiting: false });
         }
         let f = &self.folded;

@@ -16,7 +16,7 @@ use concord::kinds::{self, Plane};
 use concord::rumor::Rumor;
 use concord::stream::{Opened, StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
 use concord::Bytes32;
-use concord::guestbook::{FoldedTimeout, fold_timeouts};
+use concord::guestbook::{FoldedTimeout, TimeoutBook, fold_timeouts};
 use concord::judge::{Post, Verdict, judge_post};
 use concord::roles::perm;
 use nostr::prelude::{Event, Filter, Keys, Kind, PublicKey, Timestamp};
@@ -49,8 +49,6 @@ pub const SUB_PREFIX: usize = 32;
 
 /// Timeouts run at most 28 days, so older Guestbook entries can't hold one.
 const TIMEOUT_LOOKBACK_SECS: u64 = 28 * 24 * 60 * 60;
-/// Bound on Timeout rumors held per community: a flood can't grow it without end.
-const MAX_TIMEOUTS_HELD: usize = 10_000;
 
 /// Every address a Channel's posts arrive at: its read streams and, in a
 /// restricted Channel, its writer addresses (CORD-03 §1).
@@ -159,7 +157,7 @@ pub struct Community {
     pub routes: HashMap<String, String>,
     /// The Guestbook's Timeout rumors, by rumor id. Kept raw: whether one
     /// counts is judged against the Roster as it stands (CORD-04 §8).
-    timeouts: HashMap<String, Opened>,
+    timeouts: TimeoutBook,
     pub access: super::posting::AccessBook,
     /// The Role Matrix users are given (`/bridge role`).
     pub role_setting: super::auto_role::RoleSetting,
@@ -327,16 +325,17 @@ impl Community {
         }
     }
 
+    /// Before the first fold every author is taken; `refold` prunes.
     fn hold_timeout(&mut self, opened: Opened) {
-        if self.timeouts.len() < MAX_TIMEOUTS_HELD || self.timeouts.contains_key(&opened.rumor.id) {
-            self.timeouts.insert(opened.rumor.id.clone(), opened);
-        }
+        let f = &self.folded;
+        let folded = !f.owner.is_empty();
+        self.timeouts.hold(opened, |a| !folded || f.moderates_members(a));
     }
 
     /// The Timeouts running now, judged against the current Roster.
     pub fn timeouts(&self) -> HashMap<String, FoldedTimeout> {
         let f = &self.folded;
-        let opened: Vec<Opened> = self.timeouts.values().cloned().collect();
+        let opened = self.timeouts.rumors();
         fold_timeouts(&opened, now_ms(), &f.owner, &f.banned, |actor, target, citation| {
             f.roster.can_act_on_member(actor, &f.owner, target, perm::MODERATE_MEMBERS) && f.citation_satisfied(&self.id_bytes, actor, citation)
         })
@@ -369,6 +368,8 @@ impl Community {
                 self.folded.roster.creators = creators;
             }
         }
+        let f = &self.folded;
+        self.timeouts.prune(|a| f.moderates_members(a));
         self.channels = self.m.channels(Some(&self.folded));
         self.routes.clear();
         for ch in &self.channels {
@@ -523,6 +524,7 @@ impl Community {
 
     async fn on_control_changed(&mut self) {
         let was_banned = self.folded.banned.contains(&self.b.bot_hex());
+        let banned_before = self.folded.banned.clone();
         self.refold();
         self.take_staff_key().await;
         self.refresh_access(false).await;
@@ -531,10 +533,28 @@ impl Community {
             self.revoke("The bridge was banned from this community on Armada.").await;
             return;
         }
+        let newly: Vec<String> = self.folded.banned.difference(&banned_before).cloned().collect();
+        self.drop_banned(newly).await;
         if self.status == Status::Active
             && let Err(e) = super::portals::reconcile(self).await
         {
             tracing::warn!(community = %self.id, error = %e, "failed to reconcile portals");
+        }
+    }
+
+    /// Take banned members off Matrix: their ghosts leave the rooms and what
+    /// they posted is redacted. A Matrix user's own puppet stays: its sends
+    /// are refused instead.
+    async fn drop_banned(&mut self, banned: Vec<String>) {
+        for hex in banned {
+            let Ok(pk) = PublicKey::from_hex(&hex) else { continue };
+            if hex == self.b.bot_hex() || self.b.db.puppet_mxid(&hex).await.ok().flatten().is_some() {
+                continue;
+            }
+            super::ghosts::remove_from_portals(self, &pk, "Banned on Armada").await;
+            if let Err(e) = super::to_matrix::redact_banned(self, &pk).await {
+                tracing::warn!(community = %self.id, member = %hex, error = %format!("{e:#}"), "couldn't take a banned member's messages off Matrix");
+            }
         }
     }
 
@@ -554,7 +574,7 @@ impl Community {
         let Some(target) = opened.rumor.tag_value("p").map(str::to_owned) else { return Ok(()) };
         let citation = concord::edition::Citation::from_tags(&opened.rumor.tags);
         let f = &self.folded;
-        let authorized = f.roster.can_act_on_member(opened.author(), &f.owner, &target, concord::roles::perm::KICK)
+        let authorized = f.may_kick(opened.author(), &target)
             && f.citation_satisfied(&self.id_bytes, opened.author(), citation.as_ref());
         if !authorized {
             return Ok(());
@@ -892,7 +912,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         edition_ids: HashSet::new(),
         channels: vec![],
         routes: HashMap::new(),
-        timeouts: HashMap::new(),
+        timeouts: TimeoutBook::default(),
         access: Default::default(),
         role_setting: super::auto_role::RoleSetting::from_column(row.bridged_role.clone()),
         portals: HashMap::new(),
@@ -922,6 +942,9 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     if let Err(e) = c.load().await {
         tracing::error!(community = %c.id, error = %e, "failed to load community");
     }
+    // Bans that landed while the bridge was down.
+    let banned: Vec<String> = c.folded.banned.iter().cloned().collect();
+    c.drop_banned(banned).await;
     c.subscribe();
     if c.status == Status::Active
         && let Err(e) = super::portals::reconcile(&mut c).await

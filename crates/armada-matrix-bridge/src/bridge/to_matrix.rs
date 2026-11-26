@@ -53,8 +53,12 @@ fn finish_chat(event: &Event, key: &StreamKey, channel: &ChannelView, epoch: u64
 
 /// Whether Armada's readers show this: the bridge relays only what stands, or
 /// it becomes the way around a Timeout, a pause or a read-only Channel.
-/// Reactions and deletions are only ever held, never collapsed.
+/// Reactions and deletions are only ever held, never collapsed, and a
+/// reaction whose author lacks Add Reactions there isn't counted (CORD-04 §8).
 fn shown(c: &Community, channel_id: &str, opened: &Opened) -> bool {
+    if opened.rumor.kind == kinds::REACTION && concord::judge::reaction_ignored(&c.folded, channel_id, opened.author()) {
+        return false;
+    }
     matches!((opened.rumor.kind, c.judge(channel_id, opened)), (_, Verdict::Stands) | (kinds::REACTION | kinds::DELETE, Verdict::Collapsed))
 }
 
@@ -412,6 +416,34 @@ fn redactor(c: &Community, row: &MessageRow) -> String {
         Ok(pk) if row.origin == "armada" => c.b.ghost_mxid(&pk),
         _ => c.b.bot_mxid.clone(),
     }
+}
+
+/// Take a banned member's messages and reactions off Matrix: every honest
+/// Armada reader drops everything a banned npub published (CORD-04 §4).
+pub async fn redact_banned(c: &mut Community, pk: &PublicKey) -> Result<()> {
+    let hex = pk.to_hex();
+    let ghost = c.b.ghost_mxid(pk);
+    loop {
+        let rows = c.b.db.armada_messages_by_author(&c.id, &hex, 200).await?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            let _ = c.b.mx.redact(As::user(&ghost), &row.room_id, &row.event_id, Some("Banned on Armada")).await;
+            c.b.db.delete_message_event(&row.room_id, &row.event_id).await?;
+        }
+    }
+    loop {
+        let rows = c.b.db.armada_reactions_by_author(&c.id, &hex, 200).await?;
+        if rows.is_empty() {
+            break;
+        }
+        for r in rows {
+            let _ = c.b.mx.redact(As::user(&ghost), &r.room_id, &r.event_id, None).await;
+            c.b.db.delete_reaction(&r.room_id, &r.event_id).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Redact Matrix copies of messages whose Armada timer ran out (CORD-08).
