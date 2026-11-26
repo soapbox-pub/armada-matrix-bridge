@@ -27,11 +27,6 @@ use super::community::Community;
 use super::now_ms;
 use super::writer_keys::{HeldWriters, UsableWriter, take_writer_deliveries, usable_writer};
 
-/// Powers over other members or the Community: a Role holding any is staff's,
-/// not the way a member is let in to post (Armada `isPlainRole`).
-pub const MANAGEMENT_BITS: u64 =
-    perm::STAFF | perm::KICK | perm::MANAGE_MESSAGES | perm::MUTE_MEMBERS | perm::DEAFEN_MEMBERS | perm::MOVE_MEMBERS | perm::MODERATE_MEMBERS | perm::MANAGE_NICKNAMES;
-
 /// Why the bridge declined to post for someone: Armada's readers would hold or
 /// collapse the post, so publishing it would only put a message on the relays
 /// that nobody sees, while Matrix shows it as sent.
@@ -230,6 +225,6 @@ fn unwritable(f: &FoldedControl, channel_id_hex: &str, pk: &str, kind: u16, rest
     let bit = writer_bit(kind).unwrap_or(perm::SEND_MESSAGES);
     let private = f.channels.get(channel_id_hex).is_some_and(|c| c.private);
     let approvable =
-        f.roster.roles.iter().any(|r| r.rank.is_some() && r.permissions & MANAGEMENT_BITS == 0 && f.roster.role_channel_permissions(r, channel_id_hex, private) & bit != 0);
+        f.roster.roles.iter().any(|r| r.rank.is_some() && concord::grant::is_plain(r) && f.roster.role_channel_permissions(r, channel_id_hex, private) & bit != 0);
     if approvable { PostRefused::awaiting("you aren't approved to post in the Armada community yet") } else { PostRefused::channel(otherwise) }
 }

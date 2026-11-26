@@ -431,7 +431,8 @@ pub async fn armada(c: &mut Community, opened: &Opened, channel_id: &str) -> Res
 /// Setting one takes Manage Roles above it, so the command can't hand out a
 /// Role its caller couldn't grant themselves.
 async fn role(c: &mut Community, arg: &str, author: &str) -> Result<String> {
-    use super::auto_role::{FALLBACK_NAMES, RoleSetting, is_plain};
+    use super::auto_role::{FALLBACK_NAMES, RoleSetting, explain};
+    use concord::grant::{is_plain, role_named};
     let bot = c.b.bot_npub();
     let fallback = FALLBACK_NAMES.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(" or ");
     let describe = |c: &Community| -> String {
@@ -441,7 +442,7 @@ async fn role(c: &mut Community, arg: &str, author: &str) -> Result<String> {
             (None, RoleSetting::Role(_)) => "The Role set for Matrix users no longer exists. `/bridge role <name>` sets another.".into(),
             (Some(r), _) => match c.grant_blocked(&r) {
                 None => format!("Matrix users are given **{}** when they first post.", r.name),
-                Some(why) => format!("Matrix users should be given **{}**, but the bridge can't grant it: {}.", r.name, why.explain(&bot)),
+                Some(why) => format!("Matrix users should be given **{}**, but the bridge can't grant it: {}.", r.name, explain(why, &bot)),
             },
         }
     };
@@ -457,7 +458,7 @@ async fn role(c: &mut Community, arg: &str, author: &str) -> Result<String> {
         "off" | "none" => RoleSetting::Off,
         "auto" | "default" => RoleSetting::Auto,
         _ => {
-            let Some(r) = c.role_named(arg) else { return Ok(format!("There's no Role named “{arg}”.")) };
+            let Some(r) = role_named(&c.folded, arg) else { return Ok(format!("There's no Role named “{arg}”.")) };
             if !is_plain(&r) {
                 return Ok(format!("**{}** carries moderation or management permissions; the bridge only hands out plain Roles.", r.name));
             }
