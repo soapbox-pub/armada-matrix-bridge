@@ -9,7 +9,7 @@ use concord::kinds::{self, Plane};
 use concord::media::Imeta;
 use concord::roles::perm;
 use concord::community::ChannelView;
-use concord::judge::Verdict;
+use concord::judge::{Verdict, is_beyond_horizon, is_held_ahead};
 use concord::stream::{Opened, StreamKey, check_channel_binding, check_writer_binding, open_plane_wrap};
 use nostr::prelude::{Event, Filter, Kind, PublicKey};
 use serde_json::{Value, json};
@@ -63,21 +63,74 @@ fn shown(c: &Community, channel_id: &str, opened: &Opened) -> bool {
 }
 
 pub async fn handle(c: &mut Community, event: Event) -> Result<()> {
-    handle_inner(c, event, false).await
+    handle_inner(c, event, false, false).await
+}
+
+/// The most chat wraps kept waiting per Channel, per author, and in bytes
+/// over a community (CORD-03 §1's caps on held posts).
+const WAITING_PER_CHANNEL: usize = 500;
+const WAITING_PER_AUTHOR: usize = 50;
+const WAITING_BYTES: usize = 4 * 1024 * 1024;
+
+/// Chat Armada's readers don't show yet but may: a post the ledger or Roster
+/// doesn't stand behind (judged again as they move), and one dated ahead
+/// (shown once its time comes, CORD-03 §3). Marked seen as it arrives, so
+/// only this keeps it from being lost for good.
+#[derive(Default)]
+pub struct Waiting {
+    posts: Vec<(Event, String, String)>,
+    bytes: usize,
+}
+
+impl Waiting {
+    fn keep(&mut self, event: &Event, channel_id: &str, author: &str) {
+        if self.posts.iter().any(|(e, _, _)| e.id == event.id) {
+            return;
+        }
+        let len = event.content.len();
+        let in_channel = self.posts.iter().filter(|(_, ch, _)| ch == channel_id).count();
+        let by_author = self.posts.iter().filter(|(_, ch, a)| ch == channel_id && a == author).count();
+        if in_channel >= WAITING_PER_CHANNEL || by_author >= WAITING_PER_AUTHOR || self.bytes + len > WAITING_BYTES {
+            return;
+        }
+        self.bytes += len;
+        self.posts.push((event.clone(), channel_id.to_owned(), author.to_owned()));
+    }
+
+    fn take(&mut self) -> Vec<Event> {
+        self.bytes = 0;
+        std::mem::take(&mut self.posts).into_iter().map(|(e, _, _)| e).collect()
+    }
+}
+
+/// Judge what is waiting again, after the ledger, Roster or Guestbook moved
+/// or time passed; what stands now is mirrored as a late arrival.
+pub async fn retry_waiting(c: &mut Community) {
+    for event in c.waiting.take() {
+        if let Err(e) = handle_inner(c, event, false, true).await {
+            tracing::debug!(community = %c.id, error = %format!("{e:#}"), "a waiting post failed");
+        }
+    }
 }
 
 /// Commands only run live: never from backfill, and never once stale (a
 /// restart replays a little history).
 const COMMAND_MAX_AGE_SECS: u64 = 600;
 
-async fn handle_inner(c: &mut Community, event: Event, backfill: bool) -> Result<()> {
+async fn handle_inner(c: &mut Community, event: Event, backfill: bool, retry: bool) -> Result<()> {
     let Some(channel_id) = c.routes.get(&event.pubkey.to_hex()).cloned() else { return Ok(()) };
     let Some(channel) = c.channel(&channel_id).cloned() else { return Ok(()) };
-    if c.seen.put(event.id.to_hex(), ()).is_some() {
+    if !retry && c.seen.put(event.id.to_hex(), ()).is_some() {
         return Ok(());
     }
     let Some(opened) = open_chat(c, &channel, &event) else { return Ok(()) };
-    if opened.author() == c.b.bot_hex() || !shown(c, &channel_id, &opened) {
+    if opened.author() == c.b.bot_hex() {
+        return Ok(());
+    }
+    // Dated ahead, a message waits for its time as Armada holds it (CORD-03 §3).
+    let now = now_ms();
+    if is_beyond_horizon(opened.ms, now) || is_held_ahead(opened.rumor.kind, opened.ms, now) || !shown(c, &channel_id, &opened) {
+        c.waiting.keep(&event, &channel_id, opened.author());
         return Ok(());
     }
     if super::commands::is_armada_command(&opened.rumor) {
@@ -97,14 +150,54 @@ async fn handle_inner(c: &mut Community, event: Event, backfill: bool) -> Result
     if c.b.db.has_rumor(&c.id, &opened.rumor.id).await? || c.b.db.reaction_by_rumor(&c.id, &opened.rumor.id).await?.is_some() {
         return Ok(());
     }
-    match opened.rumor.kind {
+    let res = match opened.rumor.kind {
         kinds::MESSAGE | kinds::COMMENT | kinds::POLL => message(c, &portal, &opened).await,
         kinds::REACTION => reaction(c, &portal, &opened).await,
         kinds::EDIT => edit(c, &portal, &opened).await,
         kinds::DELETE => delete(c, &portal, &opened).await,
         kinds::TIMER_NOTICE => timer_notice(c, &portal, &opened).await,
         _ => Ok(()),
+    };
+    // Kept to judge it again by, should the ledger or the Guestbook move.
+    if res.is_ok() && matches!(opened.rumor.kind, kinds::MESSAGE | kinds::COMMENT | kinds::POLL | kinds::REACTION) {
+        c.b.db.note_judged(&c.id, &opened.rumor.id, opened.ms, &opened.rumor.tags).await?;
     }
+    res
+}
+
+/// Take back what Matrix shows that Armada's readers no longer would
+/// (CORD-03 §1): after a restricted Channel's ledger gains an entry, or the
+/// Guestbook records a departure, the newest mirrored posts and reactions
+/// there (by `author`, if given) are judged again, and those held redacted.
+pub async fn take_back(c: &mut Community, channel_id: &str, author: Option<&str>) -> Result<()> {
+    if !c.folded.writers.contains_key(channel_id) {
+        return Ok(());
+    }
+    let Some(portal) = c.portals.get(channel_id).cloned() else { return Ok(()) };
+    let rows = c.b.db.judged_in_room(&c.id, &portal.room_id, author, 2_000).await?;
+    let history = c.history.clone();
+    let timeouts = c.timeouts();
+    for (rumor_id, who, kind, ms, tags, is_reaction) in rows {
+        let post = concord::judge::Post { author: &who, kind, ms, edited_ms: None, tags: &tags };
+        let public_until = c.m.public_until(&c.folded, channel_id);
+        if concord::judge::judge_post(&c.folded, &c.id_bytes, channel_id, post, &timeouts, Some(&history), now_ms(), public_until) != Verdict::Held {
+            continue;
+        }
+        let Ok(pk) = PublicKey::from_hex(&who) else { continue };
+        let ghost = c.b.ghost_mxid(&pk);
+        if is_reaction {
+            if let Some(r) = c.b.db.reaction_by_rumor(&c.id, &rumor_id).await? {
+                let _ = c.b.mx.redact(As::user(&ghost), &r.room_id, &r.event_id, None).await;
+                c.b.db.delete_reaction(&r.room_id, &r.event_id).await?;
+            }
+            continue;
+        }
+        for row in c.b.db.messages_by_rumor(&c.id, &rumor_id).await? {
+            let _ = c.b.mx.redact(As::user(&ghost), &row.room_id, &row.event_id, Some("No longer shown on Armada")).await;
+        }
+        c.b.db.delete_messages_by_rumor(&c.id, &rumor_id).await?;
+    }
+    Ok(())
 }
 
 /// Ephemeral traffic: typing.
@@ -482,7 +575,7 @@ pub async fn backfill(c: &mut Community, channel_id: &str) -> Result<()> {
         }
     }
     for event in events.into_iter().skip(keep_from) {
-        if let Err(e) = handle_inner(c, event, true).await {
+        if let Err(e) = handle_inner(c, event, true, false).await {
             tracing::debug!(error = %e, "backfill event failed");
         }
     }

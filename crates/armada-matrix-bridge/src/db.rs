@@ -15,6 +15,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_linked_rooms.sql")),
     (3, include_str!("../migrations/0003_bridged_role.sql")),
+    (4, include_str!("../migrations/0004_judged_rows.sql")),
 ];
 
 #[derive(Clone)]
@@ -301,6 +302,40 @@ impl Db {
     pub async fn delete_messages_by_rumor(&self, cid: &str, rumor_id: &str) -> Result<()> {
         self.exec("DELETE FROM messages WHERE community_id = $1 AND rumor_id = $2", &[&cid, &rumor_id]).await?;
         Ok(())
+    }
+
+    /// Record what an Armada rumor mirrored to Matrix is judged by.
+    pub async fn note_judged(&self, cid: &str, rumor_id: &str, ms: u64, tags: &[Vec<String>]) -> Result<()> {
+        let tags = serde_json::to_value(tags)?;
+        for table in ["messages", "reactions"] {
+            self.exec(&format!("UPDATE {table} SET rumor_ms = $3, tags = $4 WHERE community_id = $1 AND rumor_id = $2"), &[&cid, &rumor_id, &(ms as i64), &tags]).await?;
+        }
+        Ok(())
+    }
+
+    /// The newest Armada rumors mirrored into `room`, by `author` if given,
+    /// with what they are judged by: `(rumor id, author, kind, ms, tags, is_reaction)`.
+    pub async fn judged_in_room(&self, cid: &str, room: &str, author: Option<&str>, limit: i64) -> Result<Vec<(String, String, u16, u64, Vec<Vec<String>>, bool)>> {
+        let rows = self
+            .all(
+                "SELECT rumor_id, author, kind, rumor_ms, tags, false FROM messages
+                   WHERE community_id = $1 AND room_id = $2 AND origin = 'armada' AND rumor_ms IS NOT NULL AND part = 0 AND ($3::text IS NULL OR author = $3)
+                 UNION ALL
+                 SELECT rumor_id, author, 7, rumor_ms, tags, true FROM reactions
+                   WHERE community_id = $1 AND room_id = $2 AND origin = 'armada' AND rumor_ms IS NOT NULL AND ($3::text IS NULL OR author = $3)
+                 ORDER BY 4 DESC LIMIT $4",
+                &[&cid, &room, &author, &limit],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let kind: i32 = r.get(2);
+                let ms: i64 = r.get(3);
+                let tags: serde_json::Value = r.get(4);
+                (r.get(0), r.get(1), kind as u16, ms as u64, serde_json::from_value(tags).unwrap_or_default(), r.get(5))
+            })
+            .collect())
     }
 
     /// Matrix events an Armada author's rumors became, from Armada, oldest first.

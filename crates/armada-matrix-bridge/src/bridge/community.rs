@@ -162,6 +162,8 @@ pub struct Community {
     pub history: GuestbookHistory,
     pub members: HashMap<String, Coalesced>,
     pub access: super::posting::AccessBook,
+    /// Chat not shown yet that may be: judged again as things move.
+    pub waiting: super::to_matrix::Waiting,
     /// The Role Matrix users are given (`/bridge role`).
     pub role_setting: super::auto_role::RoleSetting,
     /// (member, Role) pairs a Grant was published for, or failed, this run.
@@ -606,6 +608,7 @@ impl Community {
     async fn on_control_changed(&mut self) {
         let was_banned = self.folded.banned.contains(&self.b.bot_hex());
         let banned_before = self.folded.banned.clone();
+        let ledgers_before = self.folded.writers.clone();
         self.refold();
         self.take_staff_key().await;
         self.refresh_access(false).await;
@@ -616,11 +619,20 @@ impl Community {
         }
         let newly: Vec<String> = self.folded.banned.difference(&banned_before).cloned().collect();
         self.drop_banned(newly).await;
+        // A ledger that gained an entry (a stop, a new writer) may stand behind
+        // less than it did: what's mirrored there is judged again.
+        let moved: Vec<String> = self.folded.writers.iter().filter(|(ch, l)| ledgers_before.get(*ch) != Some(l)).map(|(ch, _)| ch.clone()).collect();
+        for ch in moved {
+            if let Err(e) = Box::pin(super::to_matrix::take_back(self, &ch, None)).await {
+                tracing::warn!(community = %self.id, channel = %ch, error = %format!("{e:#}"), "couldn't take back what a ledger no longer stands behind");
+            }
+        }
         if self.status == Status::Active
             && let Err(e) = super::portals::reconcile(self).await
         {
             tracing::warn!(community = %self.id, error = %e, "failed to reconcile portals");
         }
+        Box::pin(super::to_matrix::retry_waiting(self)).await;
     }
 
     /// Take banned members off Matrix: their ghosts leave the rooms and what
@@ -649,6 +661,19 @@ impl Community {
         }
         self.regroup();
         self.on_departures().await;
+        // A departure ends a writer's standing from when it happened (CORD-03 §1).
+        let departed = match opened.rumor.kind {
+            kinds::KICK => opened.rumor.tag_value("p").map(str::to_lowercase),
+            kinds::JOIN_LEAVE if opened.rumor.content == "leave" => Some(opened.author().to_owned()),
+            _ => None,
+        };
+        if let Some(who) = departed {
+            let restricted: Vec<String> = self.folded.writers.keys().cloned().collect();
+            for ch in restricted {
+                let _ = Box::pin(super::to_matrix::take_back(self, &ch, Some(&who))).await;
+            }
+        }
+        Box::pin(super::to_matrix::retry_waiting(self)).await;
         Ok(())
     }
 
@@ -992,6 +1017,7 @@ impl Community {
                     if self.status != Status::Revoked {
                         self.restore_bot_join().await;
                     }
+                    super::to_matrix::retry_waiting(&mut self).await;
                     // Also heals a reconcile that failed partway (e.g. a homeserver error).
                     if self.status == Status::Active && let Err(e) = super::portals::reconcile(&mut self).await {
                         tracing::warn!(community = %self.id, error = %format!("{e:#}"), "reconcile failed");
@@ -1059,6 +1085,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         history: HashMap::new(),
         members: HashMap::new(),
         access: Default::default(),
+        waiting: Default::default(),
         role_setting: super::auto_role::RoleSetting::from_column(row.bridged_role.clone()),
         grants_tried: HashSet::new(),
         portals: HashMap::new(),
@@ -1077,6 +1104,11 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
 /// Start the actor for a stored community.
 pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Vec<PortalRow>) {
     let mut c = new_community(b.clone(), &row, m);
+    // The mailbox exists before anything subscribes: what relays send while
+    // the community loads waits here rather than being dropped unrouted, and
+    // the pool never sends an event twice.
+    let (tx, rx) = mpsc::unbounded_channel();
+    b.insert_handle(&c.id, CommunityHandle { id: c.id.clone(), tx }).await;
     c.chat_cursor = b.db.cursor(&format!("{}:chat", c.id)).await.ok().flatten();
     for p in portals {
         b.register_room(&p.room_id, &c.id).await;
@@ -1111,8 +1143,6 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     {
         tracing::warn!(community = %c.id, error = %format!("{e:#}"), "reconcile failed");
     }
-    let (tx, rx) = mpsc::unbounded_channel();
-    b.insert_handle(&c.id, CommunityHandle { id: c.id.clone(), tx }).await;
     tracing::info!(community = %c.id, name = %c.name(), status = c.status.as_str(), "community loaded");
     tokio::spawn(c.run(rx));
 }
