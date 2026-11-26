@@ -78,6 +78,14 @@ pub fn judge_post(
     if collapses(folded, channel_id_hex, &post, timeouts, now_ms, public_until_ms) { Verdict::Collapsed } else { Verdict::Stands }
 }
 
+/// Whether readers ignore a reaction by `author` here (CORD-04 §8, Armada
+/// `reactionIgnored`): on the ranked Roster, one whose author lacks
+/// ADD_REACTIONS in the Channel as the Roster stands. Ignored, not deleted,
+/// so a Roster that gives the bit back counts it again.
+pub fn reaction_ignored(folded: &FoldedControl, channel_id_hex: &str, author: &str) -> bool {
+    folded.ranked && folded.channel_permissions(author, channel_id_hex) & perm::ADD_REACTIONS == 0
+}
+
 /// A restricted Channel's judge (Armada `writerJudge`): a post stands by the
 /// ledger, at an address that takes it, or on the Roster, from a member who
 /// manages Channels or may make that write there and crossed a move of the ledger.
@@ -175,6 +183,17 @@ mod tests {
         assert_eq!(judge_post(&f, &[0; 32], CHAN, reaction, &HashMap::new(), 100_000_000, None), Verdict::Stands, "reactions stay at the read address");
         f.writers.insert(CHAN.into(), ledger_appended_locked(&empty_ledger(CHAN), 1_000, spell()).unwrap());
         assert_eq!(judge_post(&f, &[0; 32], CHAN, reaction, &HashMap::new(), 100_000_000, None), Verdict::Held, "a Locked window takes them only from writers");
+    }
+
+    #[test]
+    fn a_reaction_without_add_reactions_is_ignored_on_the_ranked_roster_only() {
+        let mut f = folded();
+        assert!(!reaction_ignored(&f, CHAN, ALICE));
+        f.roster.overwrites.push(Overwrite { scope: CHAN.into(), target: OverwriteTarget::Member(ALICE.into()), allow: 0, deny: perm::ADD_REACTIONS });
+        assert!(reaction_ignored(&f, CHAN, ALICE));
+        assert!(!reaction_ignored(&f, CHAN, OWNER));
+        f.ranked = false;
+        assert!(!reaction_ignored(&f, CHAN, ALICE));
     }
 
     #[test]

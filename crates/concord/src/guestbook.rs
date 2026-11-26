@@ -131,6 +131,65 @@ fn sole_tag<'a>(r: &'a Rumor, name: &str) -> Option<&'a str> {
     found
 }
 
+/// The most Timeout rumors a [`TimeoutBook`] holds.
+pub const MAX_TIMEOUTS_HELD: usize = 10_000;
+
+/// The Guestbook's Timeout rumors a member holds for [`fold_timeouts`], kept
+/// raw since whether one counts is judged against the Roster as it stands.
+///
+/// Any member holds the Guestbook key, so any member can publish Timeouts. A
+/// plain bounded list filled with a flood stopped taking real ones, and every
+/// Timeout after it went unseen. Only the newest per (author, target) is kept,
+/// a rumor whose author couldn't time anyone out now is refused, and when the
+/// book is full such authors' rumors are evicted first.
+#[derive(Clone, Debug, Default)]
+pub struct TimeoutBook {
+    held: HashMap<(String, String), Opened>,
+}
+
+impl TimeoutBook {
+    /// Hold `opened` if it is a Timeout. `moderates(author)` says whether the
+    /// author could time anyone out by the Roster as read; pass `|_| true`
+    /// before any fold, and [`TimeoutBook::prune`] once there is one.
+    pub fn hold(&mut self, opened: Opened, moderates: impl Fn(&str) -> bool) {
+        let r = &opened.rumor;
+        if r.kind != kinds::TIMEOUT || !moderates(&r.pubkey) {
+            return;
+        }
+        let Some(target) = sole_tag(r, "p").map(str::to_lowercase) else { return };
+        let key = (r.pubkey.clone(), target);
+        if let Some(prev) = self.held.get(&key)
+            && (opened.ms < prev.ms || (opened.ms == prev.ms && r.id >= prev.rumor.id))
+        {
+            return;
+        }
+        if !self.held.contains_key(&key) && self.held.len() >= MAX_TIMEOUTS_HELD {
+            self.prune(&moderates);
+            if self.held.len() >= MAX_TIMEOUTS_HELD {
+                return;
+            }
+        }
+        self.held.insert(key, opened);
+    }
+
+    /// Drop the rumors of authors who couldn't time anyone out now.
+    pub fn prune(&mut self, moderates: impl Fn(&str) -> bool) {
+        self.held.retain(|(author, _), _| moderates(author));
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    pub fn rumors(&self) -> Vec<Opened> {
+        self.held.values().cloned().collect()
+    }
+}
+
 /// Fold Timeouts (kind 3314, CORD-04 §8): per target, the newest by its time to
 /// the millisecond among those `may_timeout(actor, target, citation)` lets time
 /// the target out, the lower rumor id breaking a tie. `until` is capped at 28
@@ -171,4 +230,37 @@ pub fn fold_timeouts(
         out.insert(target, FoldedTimeout { by: r.pubkey.clone(), from_secs, until, ms: ev.ms, rumor_id: r.id.clone() });
     }
     out
+}
+
+#[cfg(test)]
+mod timeout_book_tests {
+    use super::*;
+    use crate::kinds::Plane;
+    use crate::stream::{StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
+    use nostr::prelude::Keys;
+
+    fn timeout(by: &Keys, target: &str, ms: u64) -> Opened {
+        let stream: StreamKey = (&crate::derive::guestbook_group_key(&[1; 32], &[2; 32], 0)).into();
+        let r = Rumor::new(kinds::TIMEOUT, "", vec![tag(["p", target]), tag(["until", "9999999999"])], &by.public_key().to_hex(), Some(ms), None);
+        open_plane_wrap(&seal_and_wrap(&r, Plane::Guestbook, &stream, by, WrapOptions::default()).unwrap(), &stream, Plane::Guestbook).unwrap()
+    }
+
+    #[test]
+    fn a_flood_from_one_member_cant_crowd_out_a_moderators_timeout() {
+        let (spammer, moderator) = (Keys::generate(), Keys::generate());
+        let target = Keys::generate().public_key().to_hex();
+        let mut book = TimeoutBook::default();
+        for i in 0..20 {
+            book.hold(timeout(&spammer, &target, 1_000 + i), |_| true);
+        }
+        assert_eq!(book.len(), 1, "one per author and target, the newest");
+        assert_eq!(book.rumors()[0].ms, 1_019);
+        let mod_hex = moderator.public_key().to_hex();
+        book.prune(|a| a == mod_hex);
+        assert!(book.is_empty());
+        book.hold(timeout(&spammer, &target, 5_000), |a| a == mod_hex);
+        book.hold(timeout(&moderator, &target, 5_000), |a| a == mod_hex);
+        assert_eq!(book.len(), 1);
+        assert_eq!(book.rumors()[0].author(), mod_hex);
+    }
 }
