@@ -25,7 +25,8 @@ pub async fn fetch_profile(b: &Bridge, pk: &PublicKey, extra_relays: &[String]) 
     let mut relays = b.relays();
     relays.extend(extra_relays.iter().cloned());
     relays.dedup();
-    let events = b.pool.query(&relays, vec![Filter::new().kind(Kind::Metadata).author(*pk).limit(1)], Duration::from_secs(4)).await;
+    // Settled: a profile is cosmetic, and a slow relay mustn't hold up a message.
+    let events = b.pool.query_settled(&relays, vec![Filter::new().kind(Kind::Metadata).author(*pk).limit(1)], Duration::from_secs(4), Duration::from_secs(1)).await;
     let newest = events.into_iter().filter(|e| e.verify().is_ok()).max_by_key(|e| e.created_at)?;
     let v: Value = serde_json::from_str(&newest.content).ok()?;
     let pick = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);

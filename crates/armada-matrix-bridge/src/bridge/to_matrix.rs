@@ -558,7 +558,7 @@ pub async fn backfill(c: &mut Community, channel_id: &str) -> Result<()> {
     let Some(ch) = c.channel(channel_id).cloned() else { return Ok(()) };
     let authors: Vec<PublicKey> = super::community::chat_addresses(&ch);
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(authors).limit(limit * 3);
-    let mut events = c.b.pool.query(&c.relays(), vec![filter], Duration::from_secs(10)).await;
+    let mut events = c.b.pool.query_settled(&c.relays(), vec![filter], Duration::from_secs(10), Duration::from_secs(2)).await;
     events.sort_by_key(|e| e.created_at);
     // Keep the newest `limit` visible messages plus whatever refers to them.
     let mut visible = 0usize;

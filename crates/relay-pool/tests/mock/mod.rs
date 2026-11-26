@@ -28,6 +28,9 @@ pub struct MockRelay {
     store: Arc<Mutex<Vec<Event>>>,
     live: broadcast::Sender<Event>,
     kill: watch::Sender<u64>,
+    refuse: Arc<Mutex<(usize, String)>>,
+    delay: Arc<Mutex<std::time::Duration>>,
+    open: Arc<Mutex<usize>>,
 }
 
 impl MockRelay {
@@ -38,12 +41,18 @@ impl MockRelay {
         let store = Arc::new(Mutex::new(Vec::new()));
         let (live, _) = broadcast::channel(1024);
         let (kill, _) = watch::channel(0);
+        let refuse = Arc::new(Mutex::new((0, String::new())));
+        let delay = Arc::new(Mutex::new(std::time::Duration::ZERO));
+        let open = Arc::new(Mutex::new(0));
         let relay = MockRelay {
             url: url.clone(),
             log: log.clone(),
             store: store.clone(),
             live: live.clone(),
             kill: kill.clone(),
+            refuse: refuse.clone(),
+            delay: delay.clone(),
+            open: open.clone(),
         };
         tokio::spawn(async move {
             loop {
@@ -58,6 +67,9 @@ impl MockRelay {
                     live: live.subscribe(),
                     kill: kill.subscribe(),
                     live_tx: live.clone(),
+                    refuse: refuse.clone(),
+                    delay: delay.clone(),
+                    open: open.clone(),
                 };
                 tokio::spawn(async move {
                     if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
@@ -83,20 +95,38 @@ impl MockRelay {
         let _ = self.live.send(event);
     }
 
+    /// CLOSE the next `n` REQs with `reason`, as a rate limiter or a full
+    /// connection does.
+    pub fn refuse_next_reqs(&self, n: usize, reason: &str) {
+        *self.refuse.lock().unwrap() = (n, reason.to_string());
+    }
+
+    /// Answer every REQ only after `delay`, like a relay under load.
+    pub fn answer_after(&self, delay: std::time::Duration) {
+        *self.delay.lock().unwrap() = delay;
+    }
+
     /// Drop every open connection.
     pub fn drop_connections(&self) {
         self.kill.send_modify(|n| *n += 1);
     }
 
-    pub fn reqs_for(&self, sub_id: &str) -> Vec<Vec<Filter>> {
+    /// Every standing REQ received. Subscriptions are merged into the pool's
+    /// own REQs, whose ids start `w.`; one-shot queries use random ids.
+    pub fn standing_reqs(&self) -> Vec<Vec<Filter>> {
         self.log
             .lock()
             .unwrap()
             .reqs
             .iter()
-            .filter(|(id, _)| id == sub_id)
+            .filter(|(id, _)| id.starts_with("w."))
             .map(|(_, f)| f.clone())
             .collect()
+    }
+
+    /// Standing REQs open now, on every connection.
+    pub fn open_standing(&self) -> usize {
+        *self.open.lock().unwrap()
     }
 
     pub fn authed(&self) -> Vec<PublicKey> {
@@ -116,6 +146,13 @@ struct Ctx {
     live: broadcast::Receiver<Event>,
     live_tx: broadcast::Sender<Event>,
     kill: watch::Receiver<u64>,
+    refuse: Arc<Mutex<(usize, String)>>,
+    delay: Arc<Mutex<std::time::Duration>>,
+    open: Arc<Mutex<usize>>,
+}
+
+fn standing(id: &str) -> bool {
+    id.starts_with("w.")
 }
 
 fn matches(filters: &[Filter], event: &Event) -> bool {
@@ -182,12 +219,28 @@ impl Ctx {
                             let id = subscription_id.to_string();
                             let filters: Vec<Filter> = filters.into_iter().map(|f| f.into_owned()).collect();
                             self.log.lock().unwrap().reqs.push((id.clone(), filters.clone()));
+                            let refusal = {
+                                let mut refuse = self.refuse.lock().unwrap();
+                                (refuse.0 > 0).then(|| {
+                                    refuse.0 -= 1;
+                                    refuse.1.clone()
+                                })
+                            };
+                            if let Some(reason) = refusal {
+                                if subs.remove(&id).is_some() && standing(&id) {
+                                    *self.open.lock().unwrap() -= 1;
+                                }
+                                send(RelayMessage::closed(SubscriptionId::new(&id), &reason));
+                                continue;
+                            }
                             if self.require_auth {
                                 let all_authed = filters.iter().all(|f| {
                                     f.authors.as_ref().is_none_or(|a| a.iter().all(|pk| authed.contains(pk)))
                                 });
                                 if !all_authed {
-                                    subs.remove(&id);
+                                    if subs.remove(&id).is_some() && standing(&id) {
+                                        *self.open.lock().unwrap() -= 1;
+                                    }
                                     send(RelayMessage::closed(
                                         SubscriptionId::new(&id),
                                         "auth-required: all authors must be authenticated",
@@ -195,15 +248,23 @@ impl Ctx {
                                     continue;
                                 }
                             }
+                            let delay = *self.delay.lock().unwrap();
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                             let stored: Vec<Event> = self.store.lock().unwrap().clone();
                             for ev in stored.into_iter().filter(|e| matches(&filters, e)) {
                                 send(RelayMessage::event(SubscriptionId::new(&id), ev));
                             }
                             send(RelayMessage::eose(SubscriptionId::new(&id)));
-                            subs.insert(id, filters);
+                            if subs.insert(id.clone(), filters).is_none() && standing(&id) {
+                                *self.open.lock().unwrap() += 1;
+                            }
                         }
                         ClientMessage::Close(id) => {
-                            subs.remove(id.as_str());
+                            if subs.remove(id.as_str()).is_some() && standing(id.as_str()) {
+                                *self.open.lock().unwrap() -= 1;
+                            }
                         }
                         ClientMessage::Event(event) => {
                             let event = event.into_owned();
@@ -222,6 +283,7 @@ impl Ctx {
                 }
             }
         }
+        *self.open.lock().unwrap() -= subs.keys().filter(|id| standing(id)).count();
         writer.abort();
     }
 }
