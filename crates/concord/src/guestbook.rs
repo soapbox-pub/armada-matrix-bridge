@@ -232,6 +232,66 @@ pub fn join_to_restore(opened: &[Opened], opts: &GuestbookOpts, me: &str, owner:
     opened.iter().filter(|e| &e.stream_pk == live).map(|e| e.ms).min()
 }
 
+/// A Nickname's cap in Unicode scalar values (CORD-04 §10).
+pub const NICKNAME_MAX_CHARS: usize = 32;
+
+/// Whether `actor` may set `target`'s Nickname (Armada `mayName`): another's
+/// with MANAGE_NICKNAMES over a member they outrank; one's own with
+/// CHANGE_NICKNAME, which any member holds on the legacy Roster.
+pub fn may_name(f: &crate::control::FoldedControl, actor: &str, target: &str) -> bool {
+    if actor != target {
+        return f.roster.can_act_on_member(actor, &f.owner, target, crate::roles::perm::MANAGE_NICKNAMES);
+    }
+    actor == f.owner || f.roster.everyone.is_none() || f.roster.has(actor, crate::roles::perm::CHANGE_NICKNAME)
+}
+
+/// The Nicknames members go by (CORD-04 §10, Armada `foldNicknames`): per
+/// target the newest kind-3315 among those `may_name` lets name them, the
+/// lower rumor id breaking a tie; `""` clears; while a member's Timeout runs
+/// their own Nicknames name nobody. `opened` is the live epoch's Guestbook
+/// only. Shown without direction controls and invisible spacers, which let a
+/// Nickname pass for another, and trimmed.
+pub fn fold_nicknames(
+    opened: &[Opened],
+    now_ms: u64,
+    banned: &HashSet<String>,
+    timeouts: &HashMap<String, FoldedTimeout>,
+    may_name: impl Fn(&str, &str, Option<&Citation>) -> bool,
+) -> HashMap<String, String> {
+    let mut best: HashMap<String, (String, u64, String)> = HashMap::new();
+    for ev in opened {
+        let r = &ev.rumor;
+        if r.kind != kinds::NICKNAME || ev.ms > now_ms + MAX_FUTURE_MS || ev.seal_kind() != kinds::SEAL_ENCRYPTED || banned.contains(ev.author()) {
+            continue;
+        }
+        let Some(target) = sole_tag(r, "p").map(str::to_lowercase) else { continue };
+        if !crate::is_hex64(&target) || r.content.chars().any(char::is_control) {
+            continue;
+        }
+        if target == r.pubkey && timeouts.get(&target).is_some_and(|t| t.running(now_ms)) {
+            continue;
+        }
+        if !may_name(&r.pubkey, &target, Citation::from_tags(&r.tags).as_ref()) {
+            continue;
+        }
+        if let Some((_, ms, id)) = best.get(&target)
+            && (ev.ms < *ms || (ev.ms == *ms && r.id >= *id))
+        {
+            continue;
+        }
+        let nick: String = r.content.chars().take(NICKNAME_MAX_CHARS).collect();
+        best.insert(target, (nick, ev.ms, r.id.clone()));
+    }
+    const SPOOFING: &[char] = &['\u{061C}', '\u{200B}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}'];
+    best.into_iter()
+        .filter_map(|(pk, (nick, _, _))| {
+            let shown: String = nick.chars().filter(|c| !SPOOFING.contains(c)).collect();
+            let shown = shown.trim();
+            (!shown.is_empty()).then(|| (pk, shown.to_owned()))
+        })
+        .collect()
+}
+
 /// Every member's Guestbook entries in order of time: what a departure window reads.
 pub type GuestbookHistory = HashMap<String, Vec<Coalesced>>;
 
@@ -550,5 +610,33 @@ mod coalesce_tests {
         assert_eq!(join_to_restore(&opened, &o, &me, "owner"), Some(5_000));
         opened.push(put(&refounder, snap(vec![&me], 5_000), 1));
         assert_eq!(join_to_restore(&opened, &o, &me, "owner"), None, "carried across by a snapshot");
+    }
+}
+
+#[cfg(test)]
+mod nickname_tests {
+    use super::*;
+    use crate::kinds::Plane;
+    use crate::stream::{StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
+    use nostr::prelude::Keys;
+
+    fn nick(by: &Keys, target: &str, name: &str, ms: u64) -> Opened {
+        let s: StreamKey = (&crate::derive::guestbook_group_key(&[1; 32], &[2; 32], 0)).into();
+        let r = Rumor::new(kinds::NICKNAME, name, vec![tag(["p", target])], &by.public_key().to_hex(), Some(ms), None);
+        open_plane_wrap(&seal_and_wrap(&r, Plane::Guestbook, &s, by, WrapOptions::default()).unwrap(), &s, Plane::Guestbook).unwrap()
+    }
+
+    #[test]
+    fn a_member_names_themselves_unless_timed_out_and_spoofing_marks_are_stripped() {
+        let (alice, mallory) = (Keys::generate(), Keys::generate());
+        let a = alice.public_key().to_hex();
+        let may = |actor: &str, target: &str, _: Option<&Citation>| actor == target;
+        let opened = vec![nick(&alice, &a, "Al\u{202E}ice", 1_000), nick(&mallory, &a, "Mal", 2_000)];
+        let folded = fold_nicknames(&opened, 10_000, &HashSet::new(), &HashMap::new(), may);
+        assert_eq!(folded.get(&a).map(String::as_str), Some("Alice"), "another's Nickname for her doesn't count");
+        let t = HashMap::from([(a.clone(), FoldedTimeout { by: String::new(), from_secs: 0, until: 100, ms: 0, rumor_id: String::new() })]);
+        assert!(fold_nicknames(&opened, 10_000, &HashSet::new(), &t, may).is_empty());
+        let cleared = vec![opened[0].clone(), nick(&alice, &a, "", 3_000)];
+        assert!(fold_nicknames(&cleared, 10_000, &HashSet::new(), &HashMap::new(), may).is_empty());
     }
 }
