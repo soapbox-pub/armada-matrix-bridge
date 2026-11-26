@@ -677,7 +677,7 @@ impl Community {
     fn rekey_addresses(&self) -> Vec<(concord::derive::GroupKey, Option<(String, u64)>)> {
         let mut out = vec![(self.m.next_base_rekey_address(), None)];
         out.extend(self.m.current_base_rekey_address().map(|g| (g, None)));
-        out.extend(self.m.channel_rekey_addresses().into_iter().map(|(g, ch, epoch)| (g, Some((ch, epoch)))));
+        out.extend(self.m.channel_rekey_addresses_with(&self.folded, &self.b.bot_hex()).into_iter().map(|(g, ch, epoch)| (g, Some((ch, epoch)))));
         out
     }
 
@@ -703,6 +703,7 @@ impl Community {
             let Ok(wraps) = self.b.db.wraps(&self.id, "rekey").await else { return };
             let next = self.m.next_base_rekey_address();
             let current = self.m.current_base_rekey_address();
+            let channel_addrs = self.m.channel_rekey_addresses_with(&self.folded, &self.b.bot_hex());
             let mut base_parsed = vec![];
             let mut sibling_parsed = vec![];
             let mut channel_parsed = vec![];
@@ -712,7 +713,7 @@ impl Community {
                     base_parsed.extend(open(&next));
                 } else if let Some(cur) = current.as_ref().filter(|c| c.pubkey() == w.pubkey) {
                     sibling_parsed.extend(open(cur));
-                } else if let Some((g, ch, epoch)) = self.m.channel_rekey_addresses().into_iter().find(|(g, _, _)| g.pubkey() == w.pubkey) {
+                } else if let Some((g, ch, epoch)) = channel_addrs.iter().find(|(g, _, _)| g.pubkey() == w.pubkey).cloned() {
                     // A rotation is for the epoch and Channel its address was derived for (CORD-06 §2).
                     channel_parsed.extend(open(&g).filter(|p| p.new_epoch == epoch && p.scope_hex == ch));
                 }
