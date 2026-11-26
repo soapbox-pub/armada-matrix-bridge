@@ -372,12 +372,14 @@ pub async fn armada(c: &mut Community, opened: &Opened, channel_id: &str) -> Res
     let text = opened.rumor.content.trim();
     let mut words = text.split_whitespace().skip(1);
     let action = words.next().unwrap_or("status").to_lowercase();
+    let rest = words.clone().collect::<Vec<_>>().join(" ");
     let arg = words.next().unwrap_or("");
     let author = opened.author().to_owned();
     let f = &c.folded;
     let authorized = f.manages_channels(&author);
     let reply: String = match action.as_str() {
         "status" => c.status_text(),
+        "role" => role(c, &rest, &author).await?,
         _ if !authorized => "Only members who can manage channels can change the Matrix bridge.".into(),
         "link" => link(c, arg, channel_id, &author).await?,
         "unlink" if !c.linked => "This community is bridged as a whole Matrix space. Use `/bridge exclude` to stop bridging this channel.".into(),
@@ -419,10 +421,60 @@ pub async fn armada(c: &mut Community, opened: &Opened, channel_id: &str) -> Res
             }
             if enabled { "This channel is bridged to Matrix.".into() } else { "This channel is no longer bridged to Matrix.".into() }
         }
-        _ if c.linked => "Usage: `/bridge link <code>`, `/bridge unlink`, `/bridge status`, `/bridge revoke`.".into(),
-        _ => "Usage: `/bridge approve <code>`, `/bridge status`, `/bridge include`, `/bridge exclude`, `/bridge revoke`.".into(),
+        _ if c.linked => "Usage: `/bridge link <code>`, `/bridge unlink`, `/bridge status`, `/bridge role [<name> | off]`, `/bridge revoke`.".into(),
+        _ => "Usage: `/bridge approve <code>`, `/bridge status`, `/bridge include`, `/bridge exclude`, `/bridge role [<name> | off]`, `/bridge revoke`.".into(),
     };
     c.post_as_bot(channel_id, &reply, Some(&opened.rumor)).await
+}
+
+/// `/bridge role [<name> | off | auto]`: the Role every Matrix user is given.
+/// Setting one takes Manage Roles above it, so the command can't hand out a
+/// Role its caller couldn't grant themselves.
+async fn role(c: &mut Community, arg: &str, author: &str) -> Result<String> {
+    use super::auto_role::{FALLBACK_NAMES, RoleSetting, is_plain};
+    let bot = c.b.bot_npub();
+    let fallback = FALLBACK_NAMES.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(" or ");
+    let describe = |c: &Community| -> String {
+        match (c.bridged_role(), &c.role_setting) {
+            (None, RoleSetting::Off) => "Matrix users aren't given a Role. `/bridge role <name>` gives them one.".into(),
+            (None, RoleSetting::Auto) => format!("Matrix users aren't given a Role: none is set, and there's no plain Role named {fallback}. `/bridge role <name>` sets one."),
+            (None, RoleSetting::Role(_)) => "The Role set for Matrix users no longer exists. `/bridge role <name>` sets another.".into(),
+            (Some(r), _) => match c.grant_blocked(&r) {
+                None => format!("Matrix users are given **{}** when they first post.", r.name),
+                Some(why) => format!("Matrix users should be given **{}**, but the bridge can't grant it: {}.", r.name, why.explain(&bot)),
+            },
+        }
+    };
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return Ok(describe(c));
+    }
+    let f = &c.folded;
+    if !f.roster.is_authorized(author, &f.owner, concord::roles::perm::MANAGE_ROLES) || f.banned.contains(author) {
+        return Ok("Only members who can manage roles can choose the Role Matrix users get.".into());
+    }
+    let setting = match arg.to_lowercase().as_str() {
+        "off" | "none" => RoleSetting::Off,
+        "auto" | "default" => RoleSetting::Auto,
+        _ => {
+            let Some(r) = c.role_named(arg) else { return Ok(format!("There's no Role named “{arg}”.")) };
+            if !is_plain(&r) {
+                return Ok(format!("**{}** carries moderation or management permissions; the bridge only hands out plain Roles.", r.name));
+            }
+            if !c.may_grant(author, &r) {
+                return Ok(format!("You can't grant **{}** yourself, so you can't have the bridge grant it.", r.name));
+            }
+            RoleSetting::Role(r.role_id)
+        }
+    };
+    c.b.db.set_bridged_role(&c.id, setting.to_column()).await?;
+    c.role_setting = setting;
+    let mut reply = describe(c);
+    if c.bridged_role().is_some_and(|r| c.grant_blocked(&r).is_none()) {
+        let given = c.grant_bridged_role_to_all().await;
+        reply.push_str(&format!(" {given} Matrix {} already here {} it.", if given == 1 { "user" } else { "users" }, if given == 1 { "holds" } else { "hold" }));
+    }
+    Ok(reply)
 }
 
 /// `/bridge link <code>`: link this channel to the Matrix room the code came from.

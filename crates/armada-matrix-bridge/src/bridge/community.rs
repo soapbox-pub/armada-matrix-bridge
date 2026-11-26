@@ -161,6 +161,8 @@ pub struct Community {
     /// counts is judged against the Roster as it stands (CORD-04 §8).
     timeouts: HashMap<String, Opened>,
     pub access: super::posting::AccessBook,
+    /// The Role Matrix users are given (`/bridge role`).
+    pub role_setting: super::auto_role::RoleSetting,
     /// channel id → portal.
     pub portals: HashMap<String, PortalRow>,
     /// channel id → an Armada admin's include/exclude decision.
@@ -240,6 +242,7 @@ impl Community {
         }
         self.settings = self.b.db.channel_settings(&self.id).await?.into_iter().collect();
         self.refold();
+        self.take_staff_key().await;
         self.read_access_whole().await;
         self.refresh_access(true).await;
         self.try_rekeys().await;
@@ -299,6 +302,15 @@ impl Community {
         self.reparse_access().await;
         if self.take_access_keys() {
             tracing::info!(community = %self.id, "took private channel keys from access deliveries");
+            self.save().await;
+            self.refold();
+        }
+    }
+
+    /// The staff write key the bot's own Grant carries, kept once taken.
+    async fn take_staff_key(&mut self) {
+        if self.adopt_staff_key() {
+            tracing::info!(community = %self.id, "took the staff write key from the bridge's Grant");
             self.save().await;
             self.refold();
         }
@@ -497,7 +509,7 @@ impl Community {
 
     // ── Planes ──────────────────────────────────────────────────────────────
 
-    async fn on_control(&mut self, event: Event) -> Result<()> {
+    pub(super) async fn on_control(&mut self, event: Event) -> Result<()> {
         if !self.b.db.store_wrap(&self.id, "control", &event).await? {
             return Ok(());
         }
@@ -511,6 +523,7 @@ impl Community {
     async fn on_control_changed(&mut self) {
         let was_banned = self.folded.banned.contains(&self.b.bot_hex());
         self.refold();
+        self.take_staff_key().await;
         self.refresh_access(false).await;
         self.subscribe();
         if !was_banned && self.folded.banned.contains(&self.b.bot_hex()) {
@@ -880,6 +893,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         routes: HashMap::new(),
         timeouts: HashMap::new(),
         access: Default::default(),
+        role_setting: super::auto_role::RoleSetting::from_column(row.bridged_role.clone()),
         portals: HashMap::new(),
         settings: HashMap::new(),
         dissolved: false,

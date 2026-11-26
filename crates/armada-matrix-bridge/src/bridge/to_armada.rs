@@ -24,7 +24,7 @@ fn proxy_tag(c: &Community, room: &str, event_id: &str) -> Vec<String> {
 
 /// The puppet for a Matrix user, joined to the community at the current epoch
 /// and with a current profile.
-async fn puppet(c: &Community, mxid: &str) -> Result<Keys> {
+async fn puppet(c: &mut Community, mxid: &str) -> Result<Keys> {
     let keys = c.b.keys.puppet(mxid);
     let hex = keys.public_key().to_hex();
     c.b.db.upsert_puppet(&hex, mxid).await?;
@@ -64,6 +64,7 @@ async fn puppet(c: &Community, mxid: &str) -> Result<Keys> {
         c.publish(&join, Plane::Guestbook, &c.m.current_guestbook_stream(), &keys, WrapOptions::default()).await.context("puppet Join")?;
         c.b.db.set_puppet_joined(&c.id, &hex, c.m.root_epoch).await?;
     }
+    c.grant_bridged_role(&hex).await;
     Ok(keys)
 }
 

@@ -2,6 +2,7 @@
 //! owned by one actor task ([`community`]) that handles both its Nostr traffic and
 //! its Matrix rooms in a single order, so the two directions never race.
 
+pub mod auto_role;
 pub mod commands;
 pub mod community;
 pub mod crypto;
@@ -300,8 +301,8 @@ impl Bridge {
             "v": 1,
             "commands": [
                 { "name": "bridge", "description": "Manage the Matrix bridge for this community", "args": [
-                    { "name": "action", "type": "choice", "description": "", "required": true, "choices": ["link", "unlink", "status", "revoke", "approve", "include", "exclude"] },
-                    { "name": "code", "type": "string", "description": "The code shown on Matrix", "required": false },
+                    { "name": "action", "type": "choice", "description": "", "required": true, "choices": ["link", "unlink", "status", "role", "revoke", "approve", "include", "exclude"] },
+                    { "name": "code", "type": "string", "description": "The code shown on Matrix, or the Role Matrix users are given (off for none)", "required": false },
                 ] },
             ],
         });

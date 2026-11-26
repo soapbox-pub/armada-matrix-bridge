@@ -14,6 +14,7 @@ use concord::community::Membership;
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_linked_rooms.sql")),
+    (3, include_str!("../migrations/0003_bridged_role.sql")),
 ];
 
 #[derive(Clone)]
@@ -33,6 +34,7 @@ pub struct CommunityRow {
     pub space_room_id: Option<String>,
     pub management_room: Option<String>,
     pub mode: String,
+    pub bridged_role: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +168,11 @@ impl Db {
 
     pub async fn set_space(&self, id: &str, space: &str) -> Result<()> {
         self.exec("UPDATE communities SET space_room_id = $2 WHERE community_id = $1", &[&id, &space]).await?;
+        Ok(())
+    }
+
+    pub async fn set_bridged_role(&self, id: &str, role: Option<&str>) -> Result<()> {
+        self.exec("UPDATE communities SET bridged_role = $2, updated_at = now() WHERE community_id = $1", &[&id, &role]).await?;
         Ok(())
     }
 
@@ -384,6 +391,12 @@ impl Db {
         Ok(self.one("SELECT 1 FROM puppet_joins WHERE community_id = $1 AND pubkey = $2 AND root_epoch = $3", &[&cid, &pubkey, &(epoch as i64)]).await?.is_some())
     }
 
+    /// Puppets joined at this root epoch.
+    pub async fn joined_puppets(&self, cid: &str, epoch: u64) -> Result<Vec<String>> {
+        let rows = self.all("SELECT pubkey FROM puppet_joins WHERE community_id = $1 AND root_epoch = $2", &[&cid, &(epoch as i64)]).await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
     pub async fn set_puppet_joined(&self, cid: &str, pubkey: &str, epoch: u64) -> Result<()> {
         self.exec(
             "INSERT INTO puppet_joins (community_id, pubkey, root_epoch) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
@@ -469,7 +482,7 @@ impl Db {
     }
 }
 
-const COMMUNITY_COLS: &str = "community_id, membership, status, approval_code, requested_by, approved_by, space_room_id, management_room, mode";
+const COMMUNITY_COLS: &str = "community_id, membership, status, approval_code, requested_by, approved_by, space_room_id, management_room, mode, bridged_role";
 const MESSAGE_COLS: &str = "room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at";
 const REACTION_COLS: &str = "room_id, event_id, community_id, rumor_id, target_rumor_id, author, key, origin";
 
@@ -485,6 +498,7 @@ impl From<&Row> for CommunityRow {
             space_room_id: r.get(6),
             management_room: r.get(7),
             mode: r.get(8),
+            bridged_role: r.get(9),
         }
     }
 }
