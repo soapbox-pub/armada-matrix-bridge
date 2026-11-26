@@ -5,16 +5,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::control::FoldedControl;
+use crate::control::{FoldedControl, cap_relays};
 use crate::derive::{
-    GroupKey, base_rekey_group_key, channel_group_key, channel_rekey_group_key, control_group_key, control_signer_group_key,
-    guestbook_group_key,
+    GroupKey, base_rekey_group_key, channel_group_key, channel_rekey_group_key, community_id_of, control_group_key,
+    control_signer_group_key, guestbook_group_key,
 };
 use crate::invite::{BundleChannel, InviteBundle};
 use crate::rekey::{self, Continuity, Rotation};
 use crate::roles::perm;
 use crate::stream::StreamKey;
-use crate::{Bytes32, hex32, to_hex};
+use crate::{Bytes32, hex32, random32, to_hex};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeldRoot {
@@ -85,6 +85,15 @@ pub struct ChannelStream {
     pub retired_at: Option<u64>,
 }
 
+/// One writer address of a restricted Channel (CORD-03 §1). Its wraps are
+/// signed by the writer key but encrypted under the Channel's READ key, so a
+/// reader opens them with each of the Channel's streams' conversation keys.
+#[derive(Clone, Debug)]
+pub struct WriterStream {
+    pub epoch: u64,
+    pub pk: nostr::prelude::PublicKey,
+}
+
 /// A Channel as the member can read it.
 #[derive(Clone, Debug)]
 pub struct ChannelView {
@@ -94,8 +103,19 @@ pub struct ChannelView {
     pub forum: bool,
     pub category: Option<String>,
     pub position: Option<f64>,
-    /// Newest first; `streams[0]` is where writes go.
+    /// The rank-key position, ordering Channels on the ranked Roster (CORD-03 §2).
+    pub rank: Option<String>,
+    /// The Category entity it files under (CORD-03 §4).
+    pub category_id: Option<String>,
+    /// `"chat"`, `"forum"`, `"voice"`, or unknown (read as chat) (CORD-03 §2).
+    pub view: Option<String>,
+    /// Newest first; `streams[0]` is where writes go, unless a Writers ledger restricts it.
     pub streams: Vec<ChannelStream>,
+    /// Every writer address the Channel's ledger names, live and retired.
+    pub writers: Vec<WriterStream>,
+    /// When a converted Channel went private, unix ms, from its opened seal
+    /// (CORD-03 §2). Its public era reads at the root streams, cut there.
+    pub public_until: Option<u64>,
 }
 
 impl ChannelView {
@@ -114,11 +134,91 @@ pub enum RekeyOutcome {
     Nothing,
 }
 
+impl Membership {
+    /// The held key of a private Channel at `epoch`, current or prior.
+    pub fn channel_key_at(&self, channel_id_hex: &str, epoch: u64) -> Option<Bytes32> {
+        let h = self.private_channels.iter().find(|c| c.id.eq_ignore_ascii_case(channel_id_hex))?;
+        let key = if h.epoch == epoch { Some(h.key.as_str()) } else { h.priors.iter().find(|p| p.epoch == epoch).map(|p| p.key.as_str()) };
+        hex32(key?)
+    }
+
+    /// When a converted private Channel went private (unix ms), from its seal
+    /// opened with the key held here (CORD-03 §2); `None` for any other.
+    pub fn public_until(&self, folded: &FoldedControl, channel_id_hex: &str) -> Option<u64> {
+        let ch = folded.channels.get(channel_id_hex).filter(|c| c.private && !c.deleted)?;
+        let sealed = ch.sealed.as_ref()?;
+        let key = self.channel_key_at(channel_id_hex, sealed.epoch)?;
+        crate::channel_seal::open_channel_seal(sealed, &key, &hex32(channel_id_hex)?)?.public_until
+    }
+
+    /// Each sealed Private Channel's `creator`, opened with the keys held here
+    /// (CORD-03 §2). Armada fills `roster.creators` from these on the ranked
+    /// Roster, and the creator, holding Manage Channels, may view the channel
+    /// with no overwrite naming them (CORD-04 §8); a reader without them
+    /// resolves that member's permissions there differently from Armada.
+    pub fn open_creators(&self, folded: &FoldedControl) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::new();
+        if !folded.ranked {
+            return out;
+        }
+        for ch in folded.channels.values().filter(|c| c.private && !c.deleted) {
+            let Some(sealed) = &ch.sealed else { continue };
+            let (Some(key), Some(id)) = (self.channel_key_at(&ch.channel_id_hex, sealed.epoch), hex32(&ch.channel_id_hex)) else { continue };
+            if let Some(creator) = crate::channel_seal::open_channel_seal(sealed, &key, &id).and_then(|o| o.creator) {
+                out.insert(ch.channel_id_hex.clone(), creator);
+            }
+        }
+        out
+    }
+}
+
 fn b32(s: &str) -> Bytes32 {
     hex32(s).expect("membership holds well-formed hex")
 }
 
 impl Membership {
+    /// A community at its genesis epoch, as its owner (or a custodian of the
+    /// owner's secrets) holds it. `control_root` is `None` for a legacy
+    /// community whose Control Plane predates the write split; its control_pk
+    /// is derived, never stored separately, so the two cannot disagree.
+    pub fn genesis(owner: &str, owner_salt: &Bytes32, root: &Bytes32, control_root: Option<&Bytes32>, relays: Vec<String>, name: String, now_ms: u64) -> Membership {
+        let owner = owner.to_lowercase();
+        let id = community_id_of(&b32(&owner), owner_salt);
+        let control_pk = control_root.map(|cr| control_signer_group_key(cr, &id, 0).pk_hex());
+        Membership {
+            community_id: to_hex(&id),
+            owner,
+            owner_salt: to_hex(owner_salt),
+            root_epoch: 0,
+            root: to_hex(root),
+            control_pk: control_pk.clone(),
+            control_root: control_root.map(|c| to_hex(c)),
+            held_roots: vec![HeldRoot { epoch: 0, key: to_hex(root), control_pk, retired_at: None, refounder: None }],
+            private_channels: vec![],
+            channel_cuts: vec![],
+            relays: cap_relays(relays),
+            name,
+            joined_at_ms: now_ms,
+            excluded_at: None,
+        }
+    }
+
+    /// Mint a brand-new community (CORD-02 §1): a random `owner_salt` commits the
+    /// owner into the self-certifying id, and the access key and the staff write
+    /// key are independent random secrets, so access can rotate while identity
+    /// stays fixed. The caller publishes the genesis editions.
+    pub fn mint(name: &str, owner: &str, relays: Vec<String>, now_ms: u64) -> Membership {
+        Membership::genesis(owner, &random32(), &random32(), Some(&random32()), relays, name.to_owned(), now_ms)
+    }
+
+    /// The current Control Plane stream with its signing secret, or `None` when
+    /// the epoch is split and this member does not hold the staff key: a wrap
+    /// published without it fails the plane's signature check everywhere.
+    pub fn control_write_stream(&self) -> Option<StreamKey> {
+        let stream = self.current_control_stream();
+        stream.sk.is_some().then_some(stream)
+    }
+
     pub fn from_bundle(bundle: &InviteBundle, now_ms: u64) -> Membership {
         Membership {
             community_id: bundle.community_id.to_lowercase(),
@@ -217,22 +317,68 @@ impl Membership {
                 .collect();
             let held = self.private_channels.iter().find(|c| c.id == def.channel_id_hex);
             let channel_streams = held.map(|h| private_streams(h, &id)).unwrap_or_default();
+            // A sealed Private Channel's details are readable only with its key
+            // (CORD-03 §2): its name, and where it sits — Category, position
+            // key and view all ride inside the seal, not beside it.
+            let opened = def.sealed.as_ref().and_then(|sealed| {
+                let key = self.channel_key_at(&def.channel_id_hex, sealed.epoch)?;
+                crate::channel_seal::open_channel_seal(sealed, &key, &id)
+            });
+            let public_until = if def.private { opened.as_ref().and_then(|o| o.public_until) } else { None };
             let streams = if def.private {
                 if held.is_none() {
                     continue;
                 }
-                channel_streams
+                // A converted Channel's public era stays history every key
+                // holder reads, at the root streams, taking only what is dated
+                // before it went private: a post arriving there later stands
+                // nowhere (CORD-03 §2). Writes still go to the channel key.
+                let public_era = public_until.map(|until| {
+                    root_streams.into_iter().map(move |r| ChannelStream { retired_at: Some(r.retired_at.map_or(until / 1000, |t| t.min(until / 1000))), ..r })
+                });
+                channel_streams.into_iter().chain(public_era.into_iter().flatten()).collect()
             } else {
                 root_streams.into_iter().chain(channel_streams).collect()
             };
+            let field = |k: &str| opened.as_ref().and_then(|o| o.metadata.get(k)).and_then(serde_json::Value::as_str).map(str::to_owned);
+            let name = match (&opened, held) {
+                (Some(_), _) => field("name").unwrap_or_default(),
+                (None, Some(h)) if def.name.is_empty() && !h.name.is_empty() => h.name.clone(),
+                // Armada shows an unopenable sealed channel by its id's first eight digits.
+                (None, _) if def.name.is_empty() => def.channel_id_hex[..8].to_owned(),
+                _ => def.name.clone(),
+            };
+            let (category_id, rank, view) = if opened.is_some() {
+                (field("category").map(|c| c.to_lowercase()), field("position"), field("view"))
+            } else {
+                (def.category_id.clone(), def.rank.clone(), def.view.clone())
+            };
+            let category = if opened.is_some() {
+                category_id.as_ref().and_then(|c| folded?.categories.get(c)).filter(|c| !c.deleted).map(|c| c.name.clone()).filter(|n| !n.is_empty())
+            } else {
+                def.category.clone()
+            };
             out.push(ChannelView {
                 id_hex: def.channel_id_hex.clone(),
-                name: def.name.clone(),
+                name,
                 private: def.private,
-                forum: def.forum,
-                category: def.category.clone(),
+                forum: view.as_deref() == Some("forum"),
+                category,
+                category_id,
                 position: def.position,
+                rank,
+                view,
                 streams,
+                writers: folded
+                    .and_then(|f| f.writers.get(&def.channel_id_hex))
+                    .map(|l| {
+                        crate::writers::writer_windows(l)
+                            .into_iter()
+                            .filter_map(|w| Some(WriterStream { epoch: w.epoch, pk: nostr::prelude::PublicKey::from_hex(&w.pk).ok()? }))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                public_until,
             });
         }
         for held in &self.private_channels {
@@ -246,15 +392,46 @@ impl Membership {
                 private: true,
                 forum: false,
                 category: None,
+                category_id: None,
                 position: None,
+                rank: None,
+                view: None,
                 streams: private_streams(held, &id),
+                writers: Vec::new(),
+                public_until: None,
             });
         }
-        out.sort_by(|a, b| match (a.position, b.position) {
-            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.name.cmp(&b.name)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.name.cmp(&b.name),
+        let ranked = folded.is_some_and(|f| f.ranked);
+        // On the ranked Roster position keys order Channels WITHIN a Category,
+        // and Categories by their own keys, uncategorized Channels first, as a
+        // Discord sidebar reads; keys restart per Category, so one flat sort by
+        // channel key interleaves them.
+        let category_key = |c: &ChannelView| -> (u8, Option<String>, Option<String>) {
+            let cat = c.category_id.as_ref().and_then(|id| folded.and_then(|f| f.categories.get(id))).filter(|k| !k.deleted);
+            match cat {
+                None => (0, None, None),
+                Some(k) => (if k.position.is_some() { 1 } else { 2 }, k.position.clone(), Some(k.id_hex.clone())),
+            }
+        };
+        out.sort_by(|a, b| {
+            if ranked {
+                let by_category = category_key(a).cmp(&category_key(b));
+                if by_category != std::cmp::Ordering::Equal {
+                    return by_category;
+                }
+                return match (&a.rank, &b.rank) {
+                    (Some(x), Some(y)) => x.cmp(y).then_with(|| a.name.cmp(&b.name)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.name.cmp(&b.name),
+                };
+            }
+            match (a.position, b.position) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.name.cmp(&b.name)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.name.cmp(&b.name),
+            }
         });
         out
     }
@@ -273,6 +450,10 @@ impl Membership {
         for c in &bundle.channels {
             let id = c.id.to_lowercase();
             if hex32(&id).is_none() || hex32(&c.key).is_none() {
+                continue;
+            }
+            // A Public Channel's entry carries the root itself (Armada `isRootKeyed`): no Private key.
+            if c.key.eq_ignore_ascii_case(&bundle.community_root) {
                 continue;
             }
             if self.channel_cuts.iter().any(|(cid, cut)| cid == &id && c.epoch < *cut) {
@@ -294,6 +475,35 @@ impl Membership {
             }
         }
         adopted
+    }
+
+    /// Adopt one private Channel key at `epoch` (an access delivery, CORD-03 §5):
+    /// a new Channel, or a held one advancing, its old key kept as a prior for
+    /// history. Never a step back, and never below a cut a rotation recorded.
+    /// Returns whether anything changed.
+    pub fn adopt_channel_key(&mut self, channel_id_hex: &str, epoch: u64, key: &Bytes32) -> bool {
+        let id = channel_id_hex.to_lowercase();
+        if self.channel_cuts.iter().any(|(cid, cut)| cid == &id && epoch < *cut) {
+            return false;
+        }
+        match self.private_channels.iter_mut().find(|h| h.id == id) {
+            Some(h) if epoch > h.epoch => {
+                h.priors.insert(0, PriorKey { key: h.key.clone(), epoch: h.epoch, retired_at: None });
+                h.key = to_hex(key);
+                h.epoch = epoch;
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.private_channels.push(PrivateChannelKey { id, key: to_hex(key), epoch, name: String::new(), priors: vec![] });
+                true
+            }
+        }
+    }
+
+    /// A Channel's access plane at the current root epoch (CORD-03 §5).
+    pub fn access_plane(&self, channel_id: &Bytes32) -> GroupKey {
+        crate::derive::channel_access_group_key(&self.root_key(), channel_id, self.root_epoch)
     }
 
     /// The address where the next base rotation would appear.

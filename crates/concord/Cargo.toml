@@ -8,11 +8,13 @@ rust-version.workspace = true
 
 [dependencies]
 aes-gcm.workspace = true
+bech32 = "0.12"
 base64.workspace = true
 hex.workspace = true
 hkdf.workspace = true
 nostr.workspace = true
 rand.workspace = true
+secp256k1 = { version = "0.30", features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

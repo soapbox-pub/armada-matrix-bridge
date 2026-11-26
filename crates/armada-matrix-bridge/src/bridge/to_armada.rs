@@ -318,6 +318,6 @@ pub async fn typing(c: &mut Community, room: &str, user: &str) -> Result<()> {
     c.typing_sent.insert(user.to_owned(), now);
     let (b, stream) = binding(c, &portal)?;
     let rumor = chat::typing(&b, &author, now_ms());
-    c.publish(&rumor, Plane::Chat, &stream, &keys, WrapOptions { ephemeral: true, expiration: None }).await?;
+    c.publish(&rumor, Plane::Chat, &stream, &keys, WrapOptions { ephemeral: true, ..Default::default() }).await?;
     Ok(())
 }

@@ -6,26 +6,41 @@
 //! module is a port of Armada's `src/concord/lib`, checked against vectors that
 //! Armada's own code generates (`tools/vectors`).
 
+pub mod channel_seal;
 pub mod chat;
 pub mod community;
 pub mod control;
+pub mod delivery;
 pub mod derive;
 pub mod direct_invite;
 pub mod edition;
 pub mod guestbook;
 pub mod invite;
+pub mod judge;
 pub mod kinds;
 pub mod media;
 pub mod nip44;
+pub mod rank;
 pub mod rekey;
 pub mod roles;
+pub mod roster;
 pub mod rumor;
+pub mod strict;
 pub mod stream;
+pub mod writers;
 
 pub use nostr;
 
 /// A raw 32-byte id or key.
 pub type Bytes32 = [u8; 32];
+
+/// 32 bytes from the OS CSPRNG: ids, salts and keys.
+pub fn random32() -> Bytes32 {
+    use rand::RngCore;
+    let mut out = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut out);
+    out
+}
 
 /// Lowercase hex of a byte slice.
 pub fn to_hex(bytes: &[u8]) -> String {

@@ -57,30 +57,67 @@ pub struct ParsedRekey {
     pub chunk_count: u64,
     pub blobs: Vec<Blob>,
     pub ms: u64,
+    /// A Severing Refounding (CORD-06 §3).
+    pub severed: bool,
     pub authority: Option<Citation>,
 }
 
+/// The most blobs a reader takes from one rekey event (CORD-06 §1); writers send at most 80.
+pub const MAX_REKEY_BLOBS_RECEIVED: usize = 120;
+
+/// The value of a tag that may appear at most once: `Err` when it repeats.
+fn unique_tag<'a>(tags: &'a [Vec<String>], name: &str) -> Result<Option<&'a str>, RekeyError> {
+    let mut found = None;
+    for t in tags.iter().filter(|t| t.len() >= 2 && t[0] == name) {
+        if found.is_some() {
+            return Err(RekeyError::Field("repeated tag"));
+        }
+        found = Some(t[1].as_str());
+    }
+    Ok(found)
+}
+
+/// Parse an opened rekey event into its rotation fields (Armada `parseRekey`,
+/// Vector `parse_rekey_chunk`): machinery tags at most once, strict decimals,
+/// exactly one `chunk` tag, `newepoch` above `prevepoch`, and blobs read as
+/// serde reads a `Vec<RekeyBlob>`.
 pub fn parse_rekey(opened: &Opened) -> Result<ParsedRekey, RekeyError> {
     let r = &opened.rumor;
     if r.kind != kinds::REKEY || opened.seal_kind() != kinds::SEAL_ENCRYPTED {
         return Err(RekeyError::NotRekey);
     }
-    let scope = r.tag_value("scope").filter(|s| is_hex64(s)).ok_or(RekeyError::Field("scope"))?;
-    let new_epoch = r.tag_value("newepoch").and_then(parse_tag_decimal).ok_or(RekeyError::Field("newepoch"))?;
-    let prev_epoch = r.tag_value("prevepoch").and_then(parse_tag_decimal).ok_or(RekeyError::Field("prevepoch"))?;
-    let prev_commit = r.tag_value("prevcommit").filter(|s| is_hex64(s)).ok_or(RekeyError::Field("prevcommit"))?;
-    let (chunk_index, chunk_count) = match r.tag("chunk") {
-        Some(t) => (
-            t.get(1).and_then(|s| parse_tag_decimal(s)).ok_or(RekeyError::Field("chunk"))?,
-            t.get(2).and_then(|s| parse_tag_decimal(s)).ok_or(RekeyError::Field("chunk"))?,
-        ),
-        None => (1, 1),
-    };
-    if chunk_index < 1 || chunk_count < 1 || chunk_index > chunk_count {
+    let scope = unique_tag(&r.tags, "scope")?.filter(|s| is_hex64(s)).ok_or(RekeyError::Field("scope"))?;
+    let new_epoch = unique_tag(&r.tags, "newepoch")?.and_then(parse_tag_decimal).ok_or(RekeyError::Field("newepoch"))?;
+    let prev_epoch = unique_tag(&r.tags, "prevepoch")?.and_then(parse_tag_decimal).ok_or(RekeyError::Field("prevepoch"))?;
+    if new_epoch <= prev_epoch {
+        return Err(RekeyError::Field("newepoch"));
+    }
+    let prev_commit = unique_tag(&r.tags, "prevcommit")?.filter(|s| is_hex64(s)).ok_or(RekeyError::Field("prevcommit"))?;
+    let chunks: Vec<&Vec<String>> = r.tags.iter().filter(|t| t.len() >= 3 && t[0] == "chunk").collect();
+    let [chunk] = chunks.as_slice() else { return Err(RekeyError::Field("chunk")) };
+    let chunk_index = parse_tag_decimal(&chunk[1]).ok_or(RekeyError::Field("chunk"))?;
+    let chunk_count = parse_tag_decimal(&chunk[2]).ok_or(RekeyError::Field("chunk"))?;
+    if chunk_index < 1 || chunk_count < 1 || chunk_index > chunk_count || chunk_count > u32::MAX as u64 {
         return Err(RekeyError::Field("chunk"));
     }
-    let raw: Vec<serde_json::Value> = serde_json::from_str(&r.content).map_err(|_| RekeyError::Field("content"))?;
-    let blobs = raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
+    // CORD-06 §3: present means exactly "1".
+    let severed = match unique_tag(&r.tags, "sever")? {
+        None => false,
+        Some("1") => true,
+        Some(_) => return Err(RekeyError::Field("sever")),
+    };
+    let raw = crate::strict::parse_value(&r.content).ok_or(RekeyError::Field("content"))?;
+    let list = raw.as_array().filter(|a| a.len() <= MAX_REKEY_BLOBS_RECEIVED).ok_or(RekeyError::Field("content"))?;
+    let mut blobs = Vec::with_capacity(list.len());
+    for b in list {
+        if crate::strict::repeated_keys(b) {
+            return Err(RekeyError::Field("content"));
+        }
+        let (Some(locator), Some(wrapped)) = (b.get("locator").and_then(|v| v.as_str()), b.get("wrapped").and_then(|v| v.as_str())) else {
+            return Err(RekeyError::Field("content"));
+        };
+        blobs.push(Blob { locator: locator.to_owned(), wrapped: wrapped.to_owned() });
+    }
     Ok(ParsedRekey {
         rotator: r.pubkey.clone(),
         scope_hex: scope.to_lowercase(),
@@ -91,6 +128,7 @@ pub fn parse_rekey(opened: &Opened) -> Result<ParsedRekey, RekeyError> {
         chunk_count,
         blobs,
         ms: opened.ms,
+        severed,
         authority: Citation::from_tags(&r.tags),
     })
 }
@@ -103,8 +141,12 @@ pub struct Rotation {
     pub new_epoch: u64,
     pub prev_epoch: u64,
     pub prev_commit: String,
+    /// The largest `n` any chunk declares: an extension raises it (CORD-06 §1).
     pub chunk_count: u64,
+    /// One entry per chunk index; chunks claiming the same index union their blobs.
     pub chunks: BTreeMap<u64, ParsedRekey>,
+    /// Any chunk marked it severing, so an unmarked chunk can't launder the mark away.
+    pub severed: bool,
     pub authority: Option<Citation>,
 }
 
@@ -118,9 +160,9 @@ impl Rotation {
         self.chunks.values().flat_map(|c| c.blobs.iter()).find(|b| b.locator == locator_hex)
     }
 
-    /// When this rotation published (newest chunk ms).
+    /// When this rotation published: its earliest chunk.
     pub fn published_ms(&self) -> u64 {
-        self.chunks.values().map(|c| c.ms).max().unwrap_or(0)
+        self.chunks.values().map(|c| c.ms).min().unwrap_or(0)
     }
 
     /// Continuity against the held key: `prevcommit` must commit to exactly it.
@@ -154,10 +196,22 @@ pub fn group_rotations(parsed: Vec<ParsedRekey>) -> Vec<Rotation> {
             prev_commit: p.prev_commit.clone(),
             chunk_count: p.chunk_count,
             chunks: BTreeMap::new(),
+            severed: false,
             authority: p.authority.clone(),
         });
-        if p.chunk_count == set.chunk_count {
-            set.chunks.insert(p.chunk_index, p);
+        set.chunk_count = set.chunk_count.max(p.chunk_count);
+        set.severed |= p.severed;
+        match set.chunks.get_mut(&p.chunk_index) {
+            // A rotation published when its earliest chunk did (Armada takes the
+            // earliest of all, extensions included): keeping the first one met
+            // could date it after a member joined, reading as a cut it isn't.
+            Some(held) => {
+                held.ms = held.ms.min(p.ms);
+                held.blobs.extend(p.blobs);
+            }
+            None => {
+                set.chunks.insert(p.chunk_index, p);
+            }
         }
     }
     by_key.into_values().collect()
@@ -222,7 +276,88 @@ pub fn decode_base_blob(plain: &[u8], community_id: &Bytes32, epoch: u64) -> Res
     Ok(BaseBlob { new_root, control_pk: Some(control_pk), control_root: Some(control_root) })
 }
 
+/// The Grant `control_wrap` plaintext: `epoch_be[8] ‖ control_root[32]`, the
+/// epoch inside the ciphertext like every rekey blob (CORD-04 §3).
+pub fn encode_control_wrap(epoch: u64, control_root: &Bytes32) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[..8].copy_from_slice(&epoch.to_be_bytes());
+    out[8..].copy_from_slice(control_root);
+    out
+}
+
+/// A Grant's `control_wrap` field: the plaintext, base64, NIP-44'd under the
+/// granter↔member pairwise key (a bunker signer's APIs are string-only).
+pub fn seal_control_wrap(epoch: u64, control_root: &Bytes32, granter: &nostr::prelude::SecretKey, member: &nostr::prelude::PublicKey) -> Result<String, nip44::Nip44Error> {
+    let conv = crate::derive::conversation_key(granter, member);
+    nip44::encrypt_str(&conv, &STANDARD.encode(encode_control_wrap(epoch, control_root)))
+}
+
 /// Parse a decrypted 40-byte Grant `control_wrap`: `epoch_be[8] ‖ control_root[32]`.
 pub fn decode_control_wrap(plain: &[u8]) -> Option<(u64, Bytes32)> {
     (plain.len() == 40).then(|| (u64::from_be_bytes(plain[..8].try_into().unwrap()), plain[8..40].try_into().unwrap()))
+}
+
+/// Blobs per Channel-rotation event a writer sends (CORD-06 §1); readers accept 120.
+pub const CHANNEL_BLOBS_PER_EVENT: usize = 80;
+
+/// A Channel rotation's rumors (CORD-06 §1): `new_key` at `new_epoch` for each
+/// recipient (the rotator always among them), committing to `(prev_epoch,
+/// prev_key)` so a holder of the prior key can prove continuity. A Private
+/// Channel's birth on the ranked Roster is one of these from `(0,
+/// community_root)` to epoch 1 (CORD-03 §2). `authority` rides every chunk so
+/// a partial holder can judge it; absent when the owner rotates.
+#[allow(clippy::too_many_arguments)]
+pub fn build_channel_rotation(
+    rotator: &nostr::prelude::Keys,
+    channel_id: &Bytes32,
+    new_epoch: u64,
+    prev_epoch: u64,
+    prev_key: &Bytes32,
+    new_key: &Bytes32,
+    recipients: &[String],
+    ms: u64,
+    authority: Option<&Citation>,
+) -> Result<Vec<crate::rumor::Rumor>, RekeyError> {
+    let me = rotator.public_key().to_hex();
+    let scope_hex = to_hex(channel_id);
+    let mut plain = Vec::with_capacity(72);
+    plain.extend_from_slice(channel_id);
+    plain.extend_from_slice(&new_epoch.to_be_bytes());
+    plain.extend_from_slice(new_key);
+    let plain = STANDARD.encode(plain);
+    let mut who: Vec<String> = vec![me.clone()];
+    for r in recipients {
+        let r = r.to_lowercase();
+        if !who.contains(&r) {
+            who.push(r);
+        }
+    }
+    let mut blobs = Vec::new();
+    for r in &who {
+        let pk = hex32(r).and_then(|b| nostr::prelude::PublicKey::from_slice(&b).ok()).ok_or(RekeyError::Field("recipient"))?;
+        let conv = crate::derive::conversation_key(rotator.secret_key(), &pk);
+        let locator = my_locator(&me, r, &scope_hex, new_epoch).ok_or(RekeyError::Field("recipient"))?;
+        let wrapped = nip44::encrypt_str(&conv, &plain).map_err(|_| RekeyError::Decrypt)?;
+        blobs.push(serde_json::json!({ "locator": locator, "wrapped": wrapped }));
+    }
+    let prev_commit = to_hex(&epoch_key_commitment(prev_epoch, prev_key));
+    let chunks: Vec<&[serde_json::Value]> = blobs.chunks(CHANNEL_BLOBS_PER_EVENT).collect();
+    let n = chunks.len().to_string();
+    Ok(chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut tags = vec![
+                vec!["scope".to_string(), scope_hex.clone()],
+                vec!["newepoch".into(), new_epoch.to_string()],
+                vec!["prevepoch".into(), prev_epoch.to_string()],
+                vec!["prevcommit".into(), prev_commit.clone()],
+                vec!["chunk".into(), (i + 1).to_string(), n.clone()],
+            ];
+            if let Some(a) = authority {
+                tags.push(a.to_tag());
+            }
+            crate::rumor::Rumor::new(kinds::REKEY, serde_json::Value::Array(c.to_vec()).to_string(), tags, &me, Some(ms), None)
+        })
+        .collect())
 }
