@@ -313,6 +313,26 @@ impl Membership {
         guestbook_group_key(&self.root_key(), &self.id(), self.root_epoch).into()
     }
 
+    /// Each held epoch's Guestbook address and the npub whose Refounding
+    /// minted it, where known; and the addresses of epochs past 0 whose minter
+    /// this member never saw, as a joiner holds them (CORD-02 §5).
+    pub fn guestbook_authorities(&self) -> (std::collections::HashMap<String, String>, std::collections::HashSet<String>) {
+        let mut known = std::collections::HashMap::new();
+        let mut unrecorded = std::collections::HashSet::new();
+        for r in self.held_roots.iter().filter(|r| r.epoch > 0) {
+            let pk = guestbook_group_key(&b32(&r.key), &self.id(), r.epoch).pk_hex();
+            match &r.refounder {
+                Some(by) => {
+                    known.insert(pk, by.clone());
+                }
+                None => {
+                    unrecorded.insert(pk);
+                }
+            }
+        }
+        (known, unrecorded)
+    }
+
     /// The npubs whose Refoundings minted held epochs (snapshot authorities).
     pub fn snapshot_authorities(&self) -> std::collections::HashSet<String> {
         self.held_roots.iter().filter(|r| r.epoch > 0).filter_map(|r| r.refounder.clone()).collect()

@@ -25,40 +25,95 @@ pub enum MemberState {
     Join,
     Leave,
     Kick,
+    /// A Joined member the live epoch's complete snapshot omitted (CORD-02 §5).
+    Refounded,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coalesced {
+    pub pubkey: String,
     pub state: MemberState,
     pub ms: u64,
     pub rumor_id: String,
     pub from_snapshot: bool,
 }
 
-/// Coalesce opened guestbook events: latest ms per npub wins, ties to the lower
-/// rumor id, firsthand beats a snapshot at the same instant. Kicks need
-/// `can_kick(actor, target, citation)`; snapshots count only from `snapshot_authorities`.
-pub fn coalesce(
-    opened: &[Opened],
-    now_ms: u64,
-    banned: &HashSet<String>,
-    snapshot_authorities: &HashSet<String>,
-    can_kick: impl Fn(&str, &str, Option<&Citation>) -> bool,
-) -> HashMap<String, Coalesced> {
-    let mut by_member: HashMap<String, Coalesced> = HashMap::new();
-    let mut apply = |pk: String, c: Coalesced| {
-        let replace = match by_member.get(&pk) {
-            None => true,
-            Some(prev) if c.ms != prev.ms => c.ms > prev.ms,
-            Some(prev) if prev.from_snapshot != c.from_snapshot => prev.from_snapshot,
-            Some(prev) => c.rumor_id < prev.rumor_id,
-        };
-        if replace {
-            by_member.insert(pk, c);
+/// Whether `actor`'s Kick of `target`, citing `citation`, at `ms`, is honored.
+pub type CanKick<'a> = dyn Fn(&str, &str, Option<&Citation>, u64) -> bool + 'a;
+
+/// How a Guestbook is read (Armada `coalesceGuestbook`'s options).
+pub struct GuestbookOpts<'a> {
+    pub now_ms: u64,
+    pub banned: &'a HashSet<String>,
+    /// KICK or BAN and a strict outrank, plus the sync floor via the Kick's citation.
+    pub can_kick: &'a CanKick<'a>,
+    /// Guestbook address → its epoch's minter: only that npub's snapshots count there.
+    pub snapshot_authority_of: HashMap<String, String>,
+    /// Addresses of epochs whose minter this member never verified, as a joiner
+    /// holds them; resolved by [`GuestbookOpts::with_joiner_authorities`].
+    pub unrecorded: HashSet<String>,
+    /// Whether the fold lets an npub rotate the base: the owner, or a BAN holder.
+    pub may_rotate: &'a dyn Fn(&str) -> bool,
+    /// The live epoch's Guestbook address.
+    pub live_pk: Option<String>,
+}
+
+impl GuestbookOpts<'_> {
+    /// Names the minter of each unrecorded epoch (Armada `withJoinerAuthorities`):
+    /// the earliest snapshot there from an npub that may rotate the base, the
+    /// lower npub breaking a tie. The Refounder writes its snapshot as it mints.
+    fn with_joiner_authorities(&self, opened: &[Opened]) -> HashMap<String, String> {
+        let mut out = self.snapshot_authority_of.clone();
+        let mut earliest: HashMap<&str, (&str, u64)> = HashMap::new();
+        for ev in opened {
+            if ev.rumor.kind != kinds::SNAPSHOT || !self.unrecorded.contains(&ev.stream_pk) || !self.admissible(ev) {
+                continue;
+            }
+            if snap_tag(&ev.rumor.tags).is_none() || !(self.may_rotate)(ev.author()) {
+                continue;
+            }
+            let best = earliest.get(ev.stream_pk.as_str());
+            if best.is_none_or(|(a, ms)| ev.ms < *ms || (ev.ms == *ms && ev.author() < *a)) {
+                earliest.insert(&ev.stream_pk, (ev.author(), ev.ms));
+            }
         }
-    };
+        for (pk, (author, _)) in earliest {
+            out.insert(pk.to_owned(), author.to_owned());
+        }
+        out
+    }
+
+    fn admissible(&self, ev: &Opened) -> bool {
+        ev.ms <= self.now_ms + MAX_FUTURE_MS && ev.seal_kind() == kinds::SEAL_ENCRYPTED && !self.banned.contains(ev.author())
+    }
+}
+
+/// A Snapshot's `["snap", id, i, n]`: exactly one, 1 ≤ i ≤ n.
+fn snap_tag(tags: &[Vec<String>]) -> Option<(String, u64, u64)> {
+    let snaps: Vec<&Vec<String>> = tags.iter().filter(|t| t.len() >= 2 && t[0] == "snap").collect();
+    let [t] = snaps.as_slice() else { return None };
+    if t.len() < 4 || !crate::is_hex64(&t[1]) || !t[2].bytes().all(|b| b.is_ascii_digit()) || !t[3].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (i, n) = (t[2].parse::<u64>().ok()?, t[3].parse::<u64>().ok()?);
+    (i >= 1 && i <= n && n <= u32::MAX as u64).then(|| (t[1].to_lowercase(), i, n))
+}
+
+/// A Snapshot's members; malformed entries are dropped alone.
+fn snapshot_members(content: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(content) else { return vec![] };
+    list.iter()
+        .filter_map(|v| v.as_str())
+        .map(str::to_lowercase)
+        .filter(|pk| crate::is_hex64(pk) && nostr::prelude::PublicKey::from_hex(pk).is_ok())
+        .collect()
+}
+
+/// Every Guestbook entry, judged (Armada `guestbookEntries`).
+fn entries(opened: &[Opened], opts: &GuestbookOpts, mut apply: impl FnMut(Coalesced)) {
+    let authority_of = opts.with_joiner_authorities(opened);
     for ev in opened {
-        if ev.ms > now_ms + MAX_FUTURE_MS || ev.seal_kind() != kinds::SEAL_ENCRYPTED || banned.contains(ev.author()) {
+        if !opts.admissible(ev) {
             continue;
         }
         let r = &ev.rumor;
@@ -69,28 +124,187 @@ pub fn coalesce(
                     "leave" => MemberState::Leave,
                     _ => continue,
                 };
-                apply(r.pubkey.clone(), Coalesced { state, ms: ev.ms, rumor_id: r.id.clone(), from_snapshot: false });
+                apply(Coalesced { pubkey: r.pubkey.clone(), state, ms: ev.ms, rumor_id: r.id.clone(), from_snapshot: false });
             }
             kinds::KICK => {
-                let Some(target) = r.tag_value("p") else { continue };
-                if !can_kick(&r.pubkey, target, Citation::from_tags(&r.tags).as_ref()) {
+                let Some(target) = sole_tag(r, "p").map(str::to_lowercase) else { continue };
+                if !crate::is_hex64(&target) || !(opts.can_kick)(&r.pubkey, &target, Citation::from_tags(&r.tags).as_ref(), ev.ms) {
                     continue;
                 }
-                apply(target.to_owned(), Coalesced { state: MemberState::Kick, ms: ev.ms, rumor_id: r.id.clone(), from_snapshot: false });
+                apply(Coalesced { pubkey: target, state: MemberState::Kick, ms: ev.ms, rumor_id: r.id.clone(), from_snapshot: false });
             }
             kinds::SNAPSHOT => {
-                if !snapshot_authorities.contains(&r.pubkey) {
+                if authority_of.get(&ev.stream_pk) != Some(&r.pubkey) || snap_tag(&r.tags).is_none() {
                     continue;
                 }
-                let Ok(members) = serde_json::from_str::<Vec<serde_json::Value>>(&r.content) else { continue };
-                for pk in members.iter().filter_map(|v| v.as_str()).filter(|s| crate::is_hex64(s)) {
-                    apply(pk.to_lowercase(), Coalesced { state: MemberState::Join, ms: ev.ms, rumor_id: r.id.clone(), from_snapshot: true });
+                for pk in snapshot_members(&r.content) {
+                    apply(Coalesced { pubkey: pk, state: MemberState::Join, ms: ev.ms, rumor_id: r.id.clone(), from_snapshot: true });
                 }
             }
             _ => {}
         }
     }
-    by_member
+}
+
+/// The live epoch's Refounding (CORD-02 §5, Armada `liveRefound`): the union of
+/// every snapshot its minter put on the live epoch, cut at the earliest.
+/// `None` unless every snapshot is whole — a missing chunk is no departure.
+pub struct Refound {
+    pub cut: u64,
+    pub base: HashSet<String>,
+    pub rumor_id: String,
+}
+
+pub fn live_refound(opened: &[Opened], opts: &GuestbookOpts) -> Option<Refound> {
+    let live = opts.live_pk.as_ref()?;
+    let authority = opts.with_joiner_authorities(opened).get(live)?.clone();
+    let mut snapshots: HashMap<String, (HashSet<u64>, u64, Vec<&Opened>)> = HashMap::new();
+    for ev in opened {
+        if ev.rumor.kind != kinds::SNAPSHOT || &ev.stream_pk != live || ev.author() != authority || !opts.admissible(ev) {
+            continue;
+        }
+        let Some((id, i, n)) = snap_tag(&ev.rumor.tags) else { continue };
+        let s = snapshots.entry(id).or_default();
+        s.0.insert(i);
+        s.1 = s.1.max(n);
+        s.2.push(ev);
+    }
+    if snapshots.is_empty() || snapshots.values().any(|(held, n, _)| (1..=*n).any(|i| !held.contains(&i))) {
+        return None;
+    }
+    let mut out = Refound { cut: u64::MAX, base: HashSet::new(), rumor_id: String::new() };
+    for ev in snapshots.values().flat_map(|s| s.2.iter()) {
+        out.base.extend(snapshot_members(&ev.rumor.content));
+        out.cut = out.cut.min(ev.ms);
+        if out.rumor_id.is_empty() || ev.rumor.id < out.rumor_id {
+            out.rumor_id = ev.rumor.id.clone();
+        }
+    }
+    Some(out)
+}
+
+/// One final state per npub (CORD-02 §5): the latest Join, Leave or Kick wins,
+/// ties to the lower rumor id, firsthand before a snapshot at one instant; a
+/// Joined member the live Refounding omitted is `Refounded`.
+pub fn coalesce(opened: &[Opened], opts: &GuestbookOpts) -> HashMap<String, Coalesced> {
+    let mut by: HashMap<String, Coalesced> = HashMap::new();
+    entries(opened, opts, |c| {
+        let replace = match by.get(&c.pubkey) {
+            None => true,
+            Some(prev) if c.ms != prev.ms => c.ms > prev.ms,
+            Some(prev) if prev.from_snapshot != c.from_snapshot => prev.from_snapshot,
+            Some(prev) => c.rumor_id < prev.rumor_id,
+        };
+        if replace {
+            by.insert(c.pubkey.clone(), c);
+        }
+    });
+    if let (Some(refound), Some(live)) = (live_refound(opened, opts), opts.live_pk.as_ref()) {
+        let plane_of: HashMap<&str, &str> = opened.iter().map(|e| (e.rumor.id.as_str(), e.stream_pk.as_str())).collect();
+        for (pk, m) in by.iter_mut() {
+            if m.state != MemberState::Join || refound.base.contains(pk) {
+                continue;
+            }
+            let plane = plane_of.get(m.rumor_id.as_str());
+            if m.ms < refound.cut || plane.is_some_and(|p| p != live) {
+                *m = Coalesced { pubkey: pk.clone(), state: MemberState::Refounded, ms: refound.cut, rumor_id: refound.rumor_id.clone(), from_snapshot: true };
+            }
+        }
+    }
+    by
+}
+
+/// When to date `me`'s Join if the Guestbook, read whole, holds no state of
+/// theirs (CORD-02 §5, Armada `joinToRestore`): at the live Refounding's cut,
+/// else the live epoch's oldest entry, so two instances restoring it write one
+/// rumor. `None` when a state of theirs stands, or nothing dates it.
+pub fn join_to_restore(opened: &[Opened], opts: &GuestbookOpts, me: &str, owner: &str) -> Option<u64> {
+    let live = opts.live_pk.as_ref()?;
+    if me == owner || opts.banned.contains(me) {
+        return None;
+    }
+    if coalesce(opened, opts).get(me).is_some_and(|c| c.state != MemberState::Refounded) {
+        return None;
+    }
+    if let Some(r) = live_refound(opened, opts) {
+        return Some(r.cut);
+    }
+    opened.iter().filter(|e| &e.stream_pk == live).map(|e| e.ms).min()
+}
+
+/// Every member's Guestbook entries in order of time: what a departure window reads.
+pub type GuestbookHistory = HashMap<String, Vec<Coalesced>>;
+
+pub fn guestbook_history(opened: &[Opened], opts: &GuestbookOpts) -> GuestbookHistory {
+    let mut out: GuestbookHistory = HashMap::new();
+    entries(opened, opts, |c| out.entry(c.pubkey.clone()).or_default().push(c));
+    for list in out.values_mut() {
+        // Winner last: time, a snapshot seed before a firsthand entry, then the higher id first.
+        list.sort_by(|a, b| a.ms.cmp(&b.ms).then((!a.from_snapshot).cmp(&!b.from_snapshot)).then(b.rumor_id.cmp(&a.rumor_id)));
+    }
+    out
+}
+
+/// Whether `member` was away at `at_ms`: a Leave or Kick not yet followed by a Join (CORD-03 §1).
+pub fn away_at(h: &GuestbookHistory, member: &str, at_ms: u64) -> bool {
+    let mut away = false;
+    for e in h.get(member).into_iter().flatten() {
+        if e.ms > at_ms {
+            break;
+        }
+        away = e.state != MemberState::Join;
+    }
+    away
+}
+
+/// Whether a span `member` spent away holding a Kick began by `at_ms` and
+/// reaches a window that opened at `start_ms` (Armada `kickedAwayIn`).
+pub fn kicked_away_in(h: &GuestbookHistory, member: &str, start_ms: u64, at_ms: u64) -> bool {
+    let (mut from, mut kicked) = (None::<u64>, false);
+    for e in h.get(member).into_iter().flatten() {
+        match e.state {
+            MemberState::Refounded => continue,
+            MemberState::Join => {
+                if from.is_some_and(|f| kicked && f <= at_ms && e.ms > start_ms) {
+                    return true;
+                }
+                (from, kicked) = (None, false);
+            }
+            state => {
+                from.get_or_insert(e.ms);
+                kicked |= state == MemberState::Kick;
+            }
+        }
+    }
+    from.is_some_and(|f| kicked && f <= at_ms)
+}
+
+/// Whether a span `member` spent away holding a Kick reaches into a window that
+/// opened at `start_ms` (Armada `kickedInto`): a span runs from the first Leave
+/// or Kick after a Join to the next Join.
+pub fn kicked_into(h: &GuestbookHistory, member: &str, start_ms: u64) -> bool {
+    let (mut from, mut kicked) = (None::<u64>, false);
+    for e in h.get(member).into_iter().flatten() {
+        match e.state {
+            MemberState::Refounded => continue,
+            MemberState::Join => {
+                if from.is_some() && kicked && e.ms > start_ms {
+                    return true;
+                }
+                (from, kicked) = (None, false);
+            }
+            state => {
+                from.get_or_insert(e.ms);
+                kicked |= state == MemberState::Kick;
+            }
+        }
+    }
+    from.is_some() && kicked
+}
+
+/// Whether `member`'s latest entry is a Join.
+pub fn is_member_in(h: &GuestbookHistory, member: &str) -> bool {
+    h.get(member).and_then(|l| l.last()).is_some_and(|e| e.state == MemberState::Join)
 }
 
 /// A Timeout's `until` is capped this far past the rumor's own time (CORD-04 §8).
@@ -262,5 +476,79 @@ mod timeout_book_tests {
         book.hold(timeout(&moderator, &target, 5_000), |a| a == mod_hex);
         assert_eq!(book.len(), 1);
         assert_eq!(book.rumors()[0].author(), mod_hex);
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+    use crate::kinds::Plane;
+    use crate::stream::{StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
+    use nostr::prelude::Keys;
+
+    fn stream(epoch: u64) -> StreamKey {
+        (&crate::derive::guestbook_group_key(&[1; 32], &[2; 32], epoch)).into()
+    }
+
+    fn put(by: &Keys, r: Rumor, epoch: u64) -> Opened {
+        let s = stream(epoch);
+        open_plane_wrap(&seal_and_wrap(&r, Plane::Guestbook, &s, by, WrapOptions::default()).unwrap(), &s, Plane::Guestbook).unwrap()
+    }
+
+    fn kick(by: &Keys, target: &str, ms: u64) -> Rumor {
+        Rumor::new(kinds::KICK, "", vec![tag(["p", target])], &by.public_key().to_hex(), Some(ms), None)
+    }
+
+    fn opts<'a>(banned: &'a HashSet<String>, kicker: &'a str, live: u64) -> GuestbookOpts<'a> {
+        let can: &'a CanKick<'a> = Box::leak(Box::new(move |a: &str, _: &str, _: Option<&Citation>, _| a == kicker));
+        let rot: &'a dyn Fn(&str) -> bool = Box::leak(Box::new(move |a: &str| a == kicker));
+        GuestbookOpts {
+            now_ms: 10_000_000,
+            banned,
+            can_kick: can,
+            snapshot_authority_of: HashMap::new(),
+            unrecorded: HashSet::new(),
+            may_rotate: rot,
+            live_pk: Some(stream(live).pk.to_hex()),
+        }
+    }
+
+    #[test]
+    fn a_kick_before_a_later_join_counts_for_nothing_and_a_stranger_kicks_nobody() {
+        let (moderator, stranger, bot) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let me = bot.public_key().to_hex();
+        let banned = HashSet::new();
+        let mod_hex = moderator.public_key().to_hex();
+        let o = opts(&banned, &mod_hex, 0);
+        let mut opened = vec![put(&bot, join(&me, 1_000, None), 0), put(&moderator, kick(&moderator, &me, 2_000), 0)];
+        assert_eq!(coalesce(&opened, &o)[&me].state, MemberState::Kick);
+        opened.push(put(&bot, join(&me, 3_000, None), 0));
+        assert_eq!(coalesce(&opened, &o)[&me].state, MemberState::Join, "re-invited after it");
+        opened.push(put(&stranger, kick(&stranger, &me, 4_000), 0));
+        assert_eq!(coalesce(&opened, &o)[&me].state, MemberState::Join);
+        let h = guestbook_history(&opened, &o);
+        assert!(away_at(&h, &me, 2_500) && !away_at(&h, &me, 3_500));
+        assert!(kicked_away_in(&h, &me, 0, 2_500));
+        assert!(is_member_in(&h, &me));
+    }
+
+    #[test]
+    fn a_lost_join_is_restored_at_the_refounding_cut_and_never_over_one_that_stands() {
+        let (refounder, bot) = (Keys::generate(), Keys::generate());
+        let me = bot.public_key().to_hex();
+        let banned = HashSet::new();
+        let r_hex = refounder.public_key().to_hex();
+        let mut o = opts(&banned, &r_hex, 1);
+        o.unrecorded.insert(stream(1).pk.to_hex());
+        let snap = |members: Vec<&str>, ms| {
+            let snap_tag = vec!["snap".to_string(), "ab".repeat(32), "1".into(), "1".into()];
+            Rumor::new(kinds::SNAPSHOT, serde_json::to_string(&members).unwrap(), vec![snap_tag], &r_hex, Some(ms), None)
+        };
+        let other = Keys::generate().public_key().to_hex();
+        let mut opened = vec![put(&bot, join(&me, 1_000, None), 0), put(&refounder, snap(vec![&other], 5_000), 1)];
+        assert_eq!(coalesce(&opened, &o)[&me].state, MemberState::Refounded, "the snapshot omitted us");
+        assert_eq!(join_to_restore(&opened, &o, &me, "owner"), Some(5_000));
+        opened.push(put(&refounder, snap(vec![&me], 5_000), 1));
+        assert_eq!(join_to_restore(&opened, &o, &me, "owner"), None, "carried across by a snapshot");
     }
 }
