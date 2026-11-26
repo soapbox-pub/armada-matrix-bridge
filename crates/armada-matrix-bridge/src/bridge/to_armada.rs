@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::community::Community;
+use super::posting::{PostRefused, with_tags};
+use concord::community::ChannelView;
 use super::{format, now_ms};
 use crate::config::Permission;
 use crate::db::{MessageRow, PortalRow};
@@ -127,10 +129,38 @@ pub async fn handle(c: &mut Community, event: Value) -> Result<()> {
     }
 }
 
-fn binding<'a>(c: &'a Community, portal: &'a PortalRow) -> Result<(Binding<'a>, concord::stream::StreamKey)> {
-    let ch = c.channel(&portal.channel_id).context("channel is not readable")?;
-    let current = ch.current();
-    Ok((Binding { channel_id_hex: &portal.channel_id, epoch: current.epoch }, (&current.key).into()))
+/// The Channel a portal bridges, when `keys` may make a write of `kind` there
+/// that Armada's readers will take. Otherwise the room is told why, once, and
+/// nothing is published: a post Armada holds or collapses would only sit on
+/// the relays while Matrix shows it as sent.
+async fn writable(c: &mut Community, portal: &PortalRow, sender: &str, keys: &Keys, kind: u16) -> Result<Option<ChannelView>> {
+    let channel = c.channel(&portal.channel_id).cloned().context("channel is not readable")?;
+    match c.post_refusal(&channel, keys, kind) {
+        Some(refused) => {
+            tell_refused(c, portal, sender, &refused).await;
+            Ok(None)
+        }
+        None => Ok(Some(channel)),
+    }
+}
+
+async fn tell_refused(c: &mut Community, portal: &PortalRow, sender: &str, refused: &PostRefused) {
+    let key = if refused.channel_wide { format!("refused:{}:{}", portal.room_id, refused.reason) } else { format!("refused:{}:{sender}:{}", portal.room_id, refused.reason) };
+    if c.seen.put(key, ()).is_some() {
+        return;
+    }
+    let text = if refused.channel_wide {
+        format!("Messages from Matrix can't reach Armada in this room: {}.", refused.reason)
+    } else if refused.awaiting {
+        format!("{sender}: your messages can't reach Armada yet: {}. They will once you're let in there; until then they stay on Matrix.", refused.reason)
+    } else {
+        format!("{sender}: your messages can't reach Armada yet: {}.", refused.reason)
+    };
+    c.b.notice(&portal.room_id, &text).await;
+}
+
+fn binding<'a>(portal: &'a PortalRow, channel: &ChannelView) -> Binding<'a> {
+    Binding { channel_id_hex: &portal.channel_id, epoch: channel.current().epoch }
 }
 
 async fn row_for(c: &Community, room: &str, event_id: &str) -> Result<Option<MessageRow>> {
@@ -144,10 +174,12 @@ async fn message(c: &mut Community, portal: &PortalRow, sender: &str, event: &Va
     let msgtype = if event["type"] == "m.sticker" { "m.image" } else { content["msgtype"].as_str().unwrap_or("m.text") };
     let keys = puppet(c, sender).await?;
     let author = keys.public_key().to_hex();
-
     let relates = &content["m.relates_to"];
-    let reply_to = relates["m.in_reply_to"]["event_id"].as_str();
     let thread_root_event = (relates["rel_type"] == "m.thread").then(|| relates["event_id"].as_str()).flatten();
+    let kind = if thread_root_event.is_some() { kinds::COMMENT } else { kinds::MESSAGE };
+    let Some(channel) = writable(c, portal, sender, &keys, kind).await? else { return Ok(()) };
+
+    let reply_to = relates["m.in_reply_to"]["event_id"].as_str();
 
     // Text, with Matrix pills turned into nostr: mentions.
     let body = content["body"].as_str().unwrap_or_default();
@@ -194,7 +226,10 @@ async fn message(c: &mut Community, portal: &PortalRow, sender: &str, event: &Va
         Some(r) => row_for(c, room, r).await?,
         None => None,
     };
-    let (b, stream) = binding(c, portal)?;
+    let thread_kind = if thread.is_some() { kinds::COMMENT } else { kinds::MESSAGE };
+    let (stream, writer_tags) = c.send_target(&channel, &keys, thread_kind);
+    extra.extend(writer_tags);
+    let b = binding(portal, &channel);
     let rumor = match &thread {
         Some(root) => {
             let parent = reply_row.as_ref().filter(|r| r.rumor_id != root.rumor_id);
@@ -232,6 +267,7 @@ async fn edit(c: &mut Community, portal: &PortalRow, sender: &str, event: &Value
     if row.origin != "matrix" || row.author != author {
         return Ok(());
     }
+    let Some(channel) = writable(c, portal, sender, &keys, kinds::EDIT).await? else { return Ok(()) };
     let new = &content["m.new_content"];
     let html = (new["format"] == "org.matrix.custom.html").then(|| new["formatted_body"].as_str()).flatten();
     let (html, emoji) = emoticons(c, &keys, html).await;
@@ -239,7 +275,9 @@ async fn edit(c: &mut Community, portal: &PortalRow, sender: &str, event: &Value
     let mut extra: Vec<Vec<String>> = mentioned.iter().map(|pk| vec!["p".to_string(), pk.to_hex()]).collect();
     extra.extend(emoji);
     extra.push(proxy_tag(c, &portal.room_id, event["event_id"].as_str().unwrap_or_default()));
-    let (b, stream) = binding(c, portal)?;
+    let (stream, writer_tags) = c.send_target(&channel, &keys, kinds::EDIT);
+    extra.extend(writer_tags);
+    let b = binding(portal, &channel);
     let expiration = row.expires_at.map(|e| e as u64);
     let rumor = chat::edit(&b, &author, &row.rumor_id, text, extra, now_ms(), expiration);
     c.publish(&rumor, Plane::Chat, &stream, &keys, WrapOptions { expiration, ..Default::default() }).await?;
@@ -252,8 +290,9 @@ async fn reaction(c: &mut Community, portal: &PortalRow, sender: &str, event: &V
     let Some(row) = row_for(c, &portal.room_id, target).await? else { return Ok(()) };
     let keys = puppet(c, sender).await?;
     let author = keys.public_key().to_hex();
+    let Some(channel) = writable(c, portal, sender, &keys, kinds::REACTION).await? else { return Ok(()) };
     // A custom emoji reaction's key is its image; Armada reacts with `:code:` (NIP-30).
-    let (text, tags) = if key.starts_with("mxc://") {
+    let (text, mut tags) = if key.starts_with("mxc://") {
         let content = &event["content"];
         let name = content["com.beeper.reaction.shortcode"].as_str().or(content["shortcode"].as_str()).unwrap_or_default();
         let code = format::shortcode(name);
@@ -261,7 +300,9 @@ async fn reaction(c: &mut Community, portal: &PortalRow, sender: &str, event: &V
     } else {
         (key.to_owned(), vec![])
     };
-    let (b, stream) = binding(c, portal)?;
+    let (stream, writer_tags) = c.send_target(&channel, &keys, kinds::REACTION);
+    tags.extend(writer_tags);
+    let b = binding(portal, &channel);
     let t = Target { id: &row.rumor_id, kind: row.kind as u16, author: &row.author, tags: &[] };
     let rumor = chat::reaction(&b, &author, &t, &text, tags, now_ms(), c.timer_secs());
     let expiration = rumor.tag_value("expiration").and_then(concord::parse_tag_decimal);
@@ -274,7 +315,9 @@ async fn reaction(c: &mut Community, portal: &PortalRow, sender: &str, event: &V
 async fn redaction(c: &mut Community, portal: &PortalRow, sender: &str, event: &Value) -> Result<()> {
     // Room v11 moved `redacts` into content.
     let Some(target) = event["content"]["redacts"].as_str().or(event["redacts"].as_str()) else { return Ok(()) };
-    let author = c.b.keys.puppet(sender).public_key().to_hex();
+    let keys = c.b.keys.puppet(sender);
+    let author = keys.public_key().to_hex();
+    let Some(channel) = writable(c, portal, sender, &keys, kinds::DELETE).await? else { return Ok(()) };
     let (rumor_id, kind) = if let Some(r) = c.b.db.reaction_by_event(&portal.room_id, target).await? {
         if r.origin != "matrix" || r.author != author {
             return Ok(());
@@ -292,9 +335,9 @@ async fn redaction(c: &mut Community, portal: &PortalRow, sender: &str, event: &
     } else {
         return Ok(());
     };
-    let keys = c.b.keys.puppet(sender);
-    let (b, stream) = binding(c, portal)?;
-    let rumor = chat::delete(&b, &author, &rumor_id, kind, now_ms());
+    let (stream, writer_tags) = c.send_target(&channel, &keys, kinds::DELETE);
+    let b = binding(portal, &channel);
+    let rumor = with_tags(chat::delete(&b, &author, &rumor_id, kind, now_ms()), writer_tags);
     c.publish(&rumor, Plane::Chat, &stream, &keys, WrapOptions::default()).await?;
     Ok(())
 }
@@ -316,8 +359,14 @@ pub async fn typing(c: &mut Community, room: &str, user: &str) -> Result<()> {
         return Ok(());
     }
     c.typing_sent.insert(user.to_owned(), now);
-    let (b, stream) = binding(c, &portal)?;
-    let rumor = chat::typing(&b, &author, now_ms());
+    // A signal of the moment that wouldn't stand is simply not sent.
+    let channel = c.channel(&portal.channel_id).cloned().context("channel is not readable")?;
+    if c.post_refusal(&channel, &keys, kinds::TYPING).is_some() {
+        return Ok(());
+    }
+    let (stream, writer_tags) = c.send_target(&channel, &keys, kinds::TYPING);
+    let b = binding(&portal, &channel);
+    let rumor = with_tags(chat::typing(&b, &author, now_ms()), writer_tags);
     c.publish(&rumor, Plane::Chat, &stream, &keys, WrapOptions { ephemeral: true, ..Default::default() }).await?;
     Ok(())
 }

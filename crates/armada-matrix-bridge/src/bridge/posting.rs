@@ -1,0 +1,235 @@
+//! Posting as Armada's readers will take it (CORD-03 §1, §5; CORD-04 §8): where
+//! a write goes, why one wouldn't stand, and the keys that let it — Private
+//! Channel keys and writer keys, both delivered on each Channel's access plane.
+//!
+//! A Channel is restricted while `@everyone` can't post there, which is every
+//! Channel of a Community that requires approval to post. Armada holds a post
+//! at its read address from every reader; only one signed by the live writer
+//! key, with a certificate from the epoch's certifier, stands. In a Locked
+//! Channel (where `@everyone` can't react or join calls either) reactions and
+//! deletions go to the writer address too. A puppet is a member like any other
+//! here: once a moderator lets it post, Armada's writer duty delivers it the
+//! key, and it takes it the same way.
+
+use std::collections::HashMap;
+
+use concord::community::ChannelView;
+use concord::control::FoldedControl;
+use concord::delivery::{ParsedDelivery, access_delivery_admits, access_key_refuted, open_access_key, parse_delivery};
+use concord::kinds::Plane;
+use concord::roles::perm;
+use concord::rumor::Rumor;
+use concord::stream::{StreamKey, open_plane_wrap};
+use concord::writers::{ledger_locked, rides_writer_address, writer_bit};
+use nostr::prelude::{Event, Keys};
+
+use super::community::Community;
+use super::now_ms;
+use super::writer_keys::{HeldWriters, UsableWriter, take_writer_deliveries, usable_writer};
+
+/// Powers over other members or the Community: a Role holding any is staff's,
+/// not the way a member is let in to post (Armada `isPlainRole`).
+pub const MANAGEMENT_BITS: u64 =
+    perm::STAFF | perm::KICK | perm::MANAGE_MESSAGES | perm::MUTE_MEMBERS | perm::DEAFEN_MEMBERS | perm::MOVE_MEMBERS | perm::MODERATE_MEMBERS | perm::MANAGE_NICKNAMES;
+
+/// Why the bridge declined to post for someone: Armada's readers would hold or
+/// collapse the post, so publishing it would only put a message on the relays
+/// that nobody sees, while Matrix shows it as sent.
+#[derive(Debug, Clone)]
+pub struct PostRefused {
+    pub reason: &'static str,
+    /// Every Matrix user's post would be refused here, not one user's.
+    pub channel_wide: bool,
+    /// This user could post once an Armada moderator lets them: they lack a
+    /// Role that posts here (approval to post), or hold one and their writer
+    /// key hasn't been delivered yet.
+    pub awaiting: bool,
+}
+
+impl PostRefused {
+    fn channel(reason: &'static str) -> PostRefused {
+        PostRefused { reason, channel_wide: true, awaiting: false }
+    }
+
+    fn awaiting(reason: &'static str) -> PostRefused {
+        PostRefused { reason, channel_wide: false, awaiting: true }
+    }
+}
+
+/// What the access planes carry, per Channel: every delivery parsed, of any
+/// scope. Writer and Private Channel key intake each pick theirs out.
+#[derive(Default)]
+pub struct AccessBook {
+    /// Access-plane address → channel id.
+    pub planes: HashMap<String, String>,
+    pub deliveries: HashMap<String, Vec<ParsedDelivery>>,
+    /// Writer keys by identity (the bot and each puppet).
+    pub held: HashMap<String, HeldWriters>,
+}
+
+/// The access planes worth reading: every live Channel's, since any may become
+/// restricted (or private) while the bridge runs.
+pub fn access_planes(c: &Community) -> HashMap<String, (String, StreamKey)> {
+    c.folded
+        .channels
+        .values()
+        .filter(|ch| !ch.deleted)
+        .filter_map(|ch| {
+            let key: StreamKey = (&c.m.access_plane(&concord::hex32(&ch.channel_id_hex)?)).into();
+            Some((key.pk.to_hex(), (ch.channel_id_hex.clone(), key)))
+        })
+        .collect()
+}
+
+/// A rumor with `extra` tags appended, its id recomputed.
+pub fn with_tags(mut rumor: Rumor, extra: Vec<Vec<String>>) -> Rumor {
+    if extra.is_empty() {
+        return rumor;
+    }
+    rumor.tags.extend(extra);
+    rumor.id = rumor.compute_id();
+    rumor
+}
+
+impl Community {
+    /// Re-read every stored access-plane wrap under the current root's planes.
+    pub async fn reparse_access(&mut self) {
+        let planes = access_planes(self);
+        self.access.planes = planes.iter().map(|(pk, (ch, _))| (pk.clone(), ch.clone())).collect();
+        self.access.deliveries.clear();
+        let Ok(wraps) = self.b.db.wraps(&self.id, "access").await else { return };
+        let mut wraps = wraps;
+        wraps.sort_by_key(|w| w.created_at);
+        for wrap in &wraps {
+            if let Some((channel, key)) = planes.get(&wrap.pubkey.to_hex())
+                && let Some(d) = open_plane_wrap(wrap, key, Plane::Rekey).ok().and_then(|o| parse_delivery(&o))
+            {
+                self.access.deliveries.entry(channel.clone()).or_default().push(d);
+            }
+        }
+    }
+
+    /// One access-plane wrap arrived live. True when it handed the bot a
+    /// Private Channel key, so the caller refolds and resubscribes.
+    pub fn on_access_wrap(&mut self, wrap: &Event) -> bool {
+        let Some(channel) = self.access.planes.get(&wrap.pubkey.to_hex()).cloned() else { return false };
+        let Some(id) = concord::hex32(&channel) else { return false };
+        let key: StreamKey = (&self.m.access_plane(&id)).into();
+        let Some(d) = open_plane_wrap(wrap, &key, Plane::Rekey).ok().and_then(|o| parse_delivery(&o)) else { return false };
+        self.access.deliveries.entry(channel).or_default().push(d);
+        self.take_access_keys()
+    }
+
+    /// Take the Private Channel keys the ranked Roster hands the bot on the
+    /// access planes, only as Armada takes one: the fold lets the bot view the
+    /// Channel, the deliverer holds it and isn't banned, the epoch is the sealed
+    /// head's or the next (the next only from the owner or a manager), and at
+    /// the sealed head's epoch the key must open the seal. The seal is what
+    /// authenticates a key; without these checks anyone who can reach the
+    /// plane could hand the bridge a key of their own and read all it mirrors.
+    pub fn take_access_keys(&mut self) -> bool {
+        if !self.folded.ranked {
+            return false;
+        }
+        let me = self.b.bot_hex();
+        let mut learned = false;
+        for (channel, list) in &self.access.deliveries {
+            let Some(def) = self.folded.channels.get(channel).filter(|c| c.private && !c.deleted) else { continue };
+            let Some(id) = concord::hex32(channel) else { continue };
+            for d in list.iter().filter(|d| d.form == "access" && d.scope_hex == *channel) {
+                let sealed = def.sealed.as_ref();
+                if !access_delivery_admits(&self.folded, sealed, channel, &me, &d.deliverer, d.new_epoch) {
+                    continue;
+                }
+                let Some((epoch, key)) = open_access_key(d, &self.b.bot, &id) else { continue };
+                if access_key_refuted(sealed, &id, epoch, &key) {
+                    tracing::warn!(community = %self.id, %channel, deliverer = %d.deliverer, "refusing a delivered key that doesn't open the channel's seal");
+                    continue;
+                }
+                learned |= self.m.adopt_channel_key(channel, epoch, &key);
+            }
+        }
+        learned
+    }
+
+    /// The live writer key `author` may make a write of `kind` with in this
+    /// Channel: one it holds, or one the deliveries read hand it.
+    pub fn writer_for(&mut self, channel_id: &str, author: &Keys, kind: u16) -> Option<UsableWriter> {
+        let me = author.public_key().to_hex();
+        let held = self.access.held.get(&me).cloned().unwrap_or_default();
+        if let Some(w) = usable_writer(&self.folded, &self.id_bytes, channel_id, &me, kind, &held) {
+            return Some(w);
+        }
+        let taken = take_writer_deliveries(self.access.deliveries.get(channel_id)?, author, &self.id_bytes, &self.folded, channel_id, &held);
+        if taken.is_empty() {
+            return None;
+        }
+        let held = self.access.held.entry(me.clone()).or_default();
+        held.extend(taken);
+        usable_writer(&self.folded, &self.id_bytes, channel_id, &me, kind, held)
+    }
+
+    /// Where a write of `kind` by `author` goes: the read address, or in a
+    /// restricted Channel the live writer address (signed by the writer key,
+    /// encrypted under the read key) and the tags committing its epoch and
+    /// certificate (Armada `sendTarget`). In a Locked one reactions and
+    /// deletions go there too.
+    pub fn send_target(&mut self, channel: &ChannelView, author: &Keys, kind: u16) -> (StreamKey, Vec<Vec<String>>) {
+        let read: StreamKey = (&channel.current().key).into();
+        let rides = self.folded.restricting_ledger(&channel.id_hex).is_some_and(|l| rides_writer_address(kind, ledger_locked(l)));
+        match rides.then(|| self.writer_for(&channel.id_hex, author, kind)).flatten() {
+            Some(w) => (w.stream(&read), w.tags()),
+            None => (read, vec![]),
+        }
+    }
+
+    /// Why a write of `kind` by `author` would not stand in this Channel, if
+    /// it wouldn't: in a restricted Channel without a writer key it would be
+    /// held from every reader; inside a Timeout, or with Send Messages denied,
+    /// it would be collapsed. Reactions and deletions stay at the read address,
+    /// judged by no ledger, except in a Locked Channel.
+    pub fn post_refusal(&mut self, channel: &ChannelView, author: &Keys, kind: u16) -> Option<PostRefused> {
+        let pk = author.public_key().to_hex();
+        let locked = self.folded.restricting_ledger(&channel.id_hex).map(ledger_locked);
+        if !rides_writer_address(kind, locked.unwrap_or(false)) {
+            return None;
+        }
+        // A writer posts at the writer address; the owner and a manager's posts
+        // stand at the read address too (CORD-03 §1).
+        if locked.is_some() && !self.folded.manages_channels(&pk) && self.writer_for(&channel.id_hex, author, kind).is_none() {
+            return Some(unwritable(&self.folded, &channel.id_hex, &pk, kind, true, "the Armada channel is read-only: only its writers can post there"));
+        }
+        // A Timeout is a moderator's word on Armada: posts inside it collapse
+        // there (CORD-04 §8), so a timed-out puppet isn't posted for.
+        if self.timeouts().get(&pk).is_some_and(|t| t.running(now_ms())) {
+            return Some(PostRefused { reason: "you are timed out in the Armada community", channel_wide: false, awaiting: false });
+        }
+        let f = &self.folded;
+        if f.ranked {
+            let p = f.channel_permissions(&pk, &channel.id_hex);
+            // A private channel lets in only those its overwrites name, and a
+            // puppet is named by none: every post would be collapsed.
+            if p & perm::VIEW_CHANNEL == 0 {
+                return Some(PostRefused::channel("the Armada channel is private, and Matrix users aren't let into it"));
+            }
+            if writer_bit(kind).is_some_and(|bit| p & bit == 0) {
+                return Some(unwritable(f, &channel.id_hex, &pk, kind, false, "Send Messages is denied to Matrix users in the Armada channel"));
+            }
+        }
+        None
+    }
+}
+
+/// Why `pk` can't make a write of `kind` here: waiting on a writer key they're
+/// owed, waiting on approval when a plain Role would let them write here, or,
+/// when none would, `otherwise` for the whole Channel.
+fn unwritable(f: &FoldedControl, channel_id_hex: &str, pk: &str, kind: u16, restricted: bool, otherwise: &'static str) -> PostRefused {
+    if restricted && f.may_send_kind(pk, channel_id_hex, kind) {
+        return PostRefused::awaiting("your Armada writer key hasn't been delivered yet; it arrives once an Armada moderator's app is online");
+    }
+    let bit = writer_bit(kind).unwrap_or(perm::SEND_MESSAGES);
+    let private = f.channels.get(channel_id_hex).is_some_and(|c| c.private);
+    let approvable =
+        f.roster.roles.iter().any(|r| r.rank.is_some() && r.permissions & MANAGEMENT_BITS == 0 && f.roster.role_channel_permissions(r, channel_id_hex, private) & bit != 0);
+    if approvable { PostRefused::awaiting("you aren't approved to post in the Armada community yet") } else { PostRefused::channel(otherwise) }
+}

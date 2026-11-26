@@ -35,6 +35,8 @@ pub enum PlaneSub {
     /// Ephemeral chat traffic (typing), live only.
     Live,
     Dissolved,
+    /// Each Channel's access plane: Private Channel keys and writer keys.
+    Access,
 }
 
 /// A relay subscription id, `<community id prefix>:<plane>`. Most relays cap
@@ -65,6 +67,7 @@ impl PlaneSub {
             PlaneSub::Chat => "chat",
             PlaneSub::Live => "live",
             PlaneSub::Dissolved => "dissolved",
+            PlaneSub::Access => "access",
         }
     }
 
@@ -76,6 +79,7 @@ impl PlaneSub {
             "chat" => PlaneSub::Chat,
             "live" => PlaneSub::Live,
             "dissolved" => PlaneSub::Dissolved,
+            "access" => PlaneSub::Access,
             _ => return None,
         })
     }
@@ -156,6 +160,7 @@ pub struct Community {
     /// The Guestbook's Timeout rumors, by rumor id. Kept raw: whether one
     /// counts is judged against the Roster as it stands (CORD-04 §8).
     timeouts: HashMap<String, Opened>,
+    pub access: super::posting::AccessBook,
     /// channel id → portal.
     pub portals: HashMap<String, PortalRow>,
     /// channel id → an Armada admin's include/exclude decision.
@@ -235,6 +240,8 @@ impl Community {
         }
         self.settings = self.b.db.channel_settings(&self.id).await?.into_iter().collect();
         self.refold();
+        self.read_access_whole().await;
+        self.refresh_access(true).await;
         self.try_rekeys().await;
         self.check_dissolved().await;
         Ok(())
@@ -261,6 +268,39 @@ impl Community {
                     tracing::warn!(community = %self.id, error = %e, "could not store a wrap");
                 }
             }
+        }
+    }
+
+    /// Read every Channel's access plane whole into the store: a delivery
+    /// handing the bot a Private Channel key may be far behind a relay's
+    /// newest few hundred wraps there.
+    async fn read_access_whole(&mut self) {
+        let relays = self.relays();
+        let planes = super::posting::access_planes(self);
+        if planes.is_empty() {
+            return;
+        }
+        self.b.pool.register_auth_keys(&relays, planes.values().filter_map(|(_, k)| k.sk.clone().map(Keys::new)).collect());
+        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(planes.values().map(|(_, k)| k.pk).collect::<Vec<_>>());
+        for event in super::query_all(&self.b.pool, &relays, filter).await {
+            let _ = self.b.db.store_wrap(&self.id, "access", &event).await;
+        }
+    }
+
+    /// Re-read the stored access planes when the set of planes moved (a new
+    /// Channel, a Refounding), or `force`, and take any Private Channel key
+    /// they hand the bot.
+    async fn refresh_access(&mut self, force: bool) {
+        let planes = super::posting::access_planes(self);
+        let moved = planes.len() != self.access.planes.len() || planes.keys().any(|k| !self.access.planes.contains_key(k));
+        if !(force || moved) {
+            return;
+        }
+        self.reparse_access().await;
+        if self.take_access_keys() {
+            tracing::info!(community = %self.id, "took private channel keys from access deliveries");
+            self.save().await;
+            self.refold();
         }
     }
 
@@ -370,6 +410,10 @@ impl Community {
         }
         want.push((PlaneSub::Chat, chat.clone(), vec![chat_filter]));
 
+        let access: Vec<String> = self.access.planes.keys().cloned().collect();
+        auth.extend(super::posting::access_planes(self).into_values().filter_map(|(_, k)| k.sk.map(Keys::new)));
+        want.push((PlaneSub::Access, access.clone(), vec![Filter::new().kind(wrap).authors(authors(&access))]));
+
         let current: Vec<String> =
             self.channels.iter().flat_map(|c| std::iter::once(c.current().key.pubkey()).chain(c.writers.iter().map(|w| w.pk))).map(|pk| pk.to_hex()).collect();
         let live = Filter::new().kind(Kind::Custom(kinds::WRAP_EPHEMERAL)).authors(authors(&current)).since(Timestamp::now());
@@ -395,18 +439,33 @@ impl Community {
 
     /// Seal `rumor` as `author`, wrap it at `stream`, and publish to the community's
     /// relays. Succeeds if any relay accepts.
-    pub async fn publish(&self, rumor: &Rumor, plane: Plane, stream: &StreamKey, author: &Keys, opts: WrapOptions) -> Result<Event> {
+    pub async fn publish(&self, rumor: &Rumor, plane: Plane, stream: &StreamKey, author: &Keys, mut opts: WrapOptions) -> Result<Event> {
+        // A chat wrap's `p` is its author's wrap-owner key, so the author (any
+        // instance of this bridge) can find and delete it later (CORD-01 §Deletions).
+        if plane == Plane::Chat
+            && !opts.ephemeral
+            && opts.p.is_none()
+            && let Some(id) = concord::hex32(&rumor.id)
+        {
+            opts.p = Some(concord::derive::wrap_owner_key(author.secret_key(), &stream.pk.to_bytes(), &id).public_key());
+        }
         let wrap = seal_and_wrap(rumor, plane, stream, author, opts)?;
+        // Relays drop an event past 64 KB (CORD-02 Appendix B): refuse here,
+        // where the caller can still say so.
+        anyhow::ensure!(wrap.as_json().len() <= concord::stream::MAX_EVENT_BYTES, "the message is too large for a relay event once encrypted");
         let res = self.b.pool.publish(&self.relays(), &wrap, Duration::from_secs(10)).await;
         anyhow::ensure!(!res.accepted.is_empty(), "no relay accepted the event: {:?}", res.rejected);
         Ok(wrap)
     }
 
     /// Post a message into a channel as the bridge bot.
-    pub async fn post_as_bot(&self, channel_id: &str, text: &str, quote: Option<&Rumor>) -> Result<()> {
-        let channel = self.channel(channel_id).context("channel not readable")?;
-        let current = channel.current();
-        let binding = concord::chat::Binding { channel_id_hex: channel_id, epoch: current.epoch };
+    pub async fn post_as_bot(&mut self, channel_id: &str, text: &str, quote: Option<&Rumor>) -> Result<()> {
+        let channel = self.channel(channel_id).cloned().context("channel not readable")?;
+        let bot = self.b.bot.clone();
+        // A restricted Channel takes the bot's posts at its writer address, as
+        // any member's; without a key it still posts where a manager's stand.
+        let (stream, writer_tags) = self.send_target(&channel, &bot, kinds::MESSAGE);
+        let binding = concord::chat::Binding { channel_id_hex: channel_id, epoch: channel.current().epoch };
         let target = quote.map(|q| concord::chat::Target { id: &q.id, kind: q.kind, author: &q.pubkey, tags: &q.tags });
         let rumor = concord::chat::message(
             &binding,
@@ -414,12 +473,12 @@ impl Community {
             text.to_owned(),
             None,
             target.as_ref(),
-            vec![vec!["bot".into(), self.b.bot_hex()]],
+            [vec!["bot".into(), self.b.bot_hex()]].into_iter().chain(writer_tags).collect(),
             now_ms(),
             self.timer_secs(),
         );
         let opts = WrapOptions { expiration: rumor.tag_value("expiration").and_then(|e| e.parse().ok()), ..Default::default() };
-        self.publish(&rumor, Plane::Chat, &(&current.key).into(), &self.b.bot, opts).await?;
+        self.publish(&rumor, Plane::Chat, &stream, &bot, opts).await?;
         Ok(())
     }
 
@@ -452,6 +511,7 @@ impl Community {
     async fn on_control_changed(&mut self) {
         let was_banned = self.folded.banned.contains(&self.b.bot_hex());
         self.refold();
+        self.refresh_access(false).await;
         self.subscribe();
         if !was_banned && self.folded.banned.contains(&self.b.bot_hex()) {
             self.revoke("The bridge was banned from this community on Armada.").await;
@@ -545,6 +605,7 @@ impl Community {
             }
             self.save().await;
             self.refold();
+            self.refresh_access(false).await;
             // A new epoch has an empty Guestbook until a snapshot or Join lands.
             if let Err(e) = self.publish_bot_join(None).await {
                 tracing::warn!(community = %self.id, error = %e, "could not publish the bot's Join at the new epoch");
@@ -637,7 +698,7 @@ impl Community {
         if let Some(room) = &self.management_room {
             self.b.notice(room, &format!("**{}**: {why}", self.name())).await;
         }
-        for plane in [PlaneSub::Chat, PlaneSub::Live, PlaneSub::Guestbook, PlaneSub::Rekey] {
+        for plane in [PlaneSub::Chat, PlaneSub::Live, PlaneSub::Guestbook, PlaneSub::Rekey, PlaneSub::Access] {
             self.b.pool.unsubscribe(&sub_id(&self.id, plane));
         }
     }
@@ -704,7 +765,7 @@ impl Community {
                 }
                 let leave = concord::guestbook::leave(&self.b.bot_hex(), now_ms());
                 let _ = self.publish(&leave, Plane::Guestbook, &self.m.current_guestbook_stream(), &self.b.bot, WrapOptions::default()).await;
-                for plane in [PlaneSub::Control, PlaneSub::Guestbook, PlaneSub::Rekey, PlaneSub::Chat, PlaneSub::Live, PlaneSub::Dissolved] {
+                for plane in [PlaneSub::Control, PlaneSub::Guestbook, PlaneSub::Rekey, PlaneSub::Chat, PlaneSub::Live, PlaneSub::Dissolved, PlaneSub::Access] {
                     self.b.pool.unsubscribe(&sub_id(&self.id, plane));
                 }
                 String::new()
@@ -784,6 +845,18 @@ impl Community {
                 res
             }
             PlaneSub::Live => super::to_matrix::live(self, event).await,
+            PlaneSub::Access => {
+                if self.b.db.store_wrap(&self.id, "access", &event).await? && self.on_access_wrap(&event) {
+                    tracing::info!(community = %self.id, "took a private channel key from an access delivery");
+                    self.save().await;
+                    self.refold();
+                    self.subscribe();
+                    if self.status == Status::Active {
+                        super::portals::reconcile(self).await?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -806,6 +879,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         channels: vec![],
         routes: HashMap::new(),
         timeouts: HashMap::new(),
+        access: Default::default(),
         portals: HashMap::new(),
         settings: HashMap::new(),
         dissolved: false,
@@ -877,7 +951,7 @@ mod tests {
     #[test]
     fn sub_ids_fit_relay_limits() {
         let cid = "8065a0e7ecd6b99fa60aaffc0559b2bdb4b768c21b566ad8855ddd443416eb29";
-        for plane in [PlaneSub::Control, PlaneSub::Guestbook, PlaneSub::Rekey, PlaneSub::Chat, PlaneSub::Live, PlaneSub::Dissolved] {
+        for plane in [PlaneSub::Control, PlaneSub::Guestbook, PlaneSub::Rekey, PlaneSub::Chat, PlaneSub::Live, PlaneSub::Dissolved, PlaneSub::Access] {
             let id = sub_id(cid, plane);
             assert!(id.len() <= 64, "{id}");
             let (prefix, name) = id.split_once(':').unwrap();
