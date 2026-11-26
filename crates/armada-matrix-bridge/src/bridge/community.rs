@@ -16,7 +16,7 @@ use concord::kinds::{self, Plane};
 use concord::rumor::Rumor;
 use concord::stream::{Opened, StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
 use concord::Bytes32;
-use concord::guestbook::{FoldedTimeout, TimeoutBook, fold_timeouts};
+use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, TimeoutBook, fold_timeouts};
 use concord::judge::{Post, Verdict, judge_post};
 use concord::roles::perm;
 use nostr::prelude::{Event, Filter, Keys, Kind, PublicKey, Timestamp};
@@ -47,8 +47,6 @@ pub fn sub_id(cid: &str, plane: PlaneSub) -> String {
 
 pub const SUB_PREFIX: usize = 32;
 
-/// Timeouts run at most 28 days, so older Guestbook entries can't hold one.
-const TIMEOUT_LOOKBACK_SECS: u64 = 28 * 24 * 60 * 60;
 
 /// Every address a Channel's posts arrive at: its read streams and, in a
 /// restricted Channel, its writer addresses (CORD-03 §1).
@@ -158,9 +156,16 @@ pub struct Community {
     /// The Guestbook's Timeout rumors, by rumor id. Kept raw: whether one
     /// counts is judged against the Roster as it stands (CORD-04 §8).
     timeouts: TimeoutBook,
+    /// Every Guestbook rumor opened, by wrap id: read whole at start, then live.
+    guestbook: HashMap<String, Opened>,
+    /// Each member's Guestbook entries in order, and their final state.
+    pub history: GuestbookHistory,
+    pub members: HashMap<String, Coalesced>,
     pub access: super::posting::AccessBook,
     /// The Role Matrix users are given (`/bridge role`).
     pub role_setting: super::auto_role::RoleSetting,
+    /// (member, Role) pairs a Grant was published for, or failed, this run.
+    pub grants_tried: HashSet<String>,
     /// channel id → portal.
     pub portals: HashMap<String, PortalRow>,
     /// channel id → an Armada admin's include/exclude decision.
@@ -237,32 +242,33 @@ impl Community {
             }
         }
         for wrap in self.b.db.wraps(&self.id, "guestbook").await? {
-            self.take_timeout(&wrap);
+            self.take_guestbook(&wrap);
         }
         self.settings = self.b.db.channel_settings(&self.id).await?.into_iter().collect();
         self.refold();
         self.take_staff_key().await;
         self.read_access_whole().await;
         self.refresh_access(true).await;
+        self.fetch_rotations().await;
         self.try_rekeys().await;
         self.check_dissolved().await;
         Ok(())
     }
 
-    /// Read the Control Plane whole, and the Guestbook as far back as a Timeout
-    /// can run, into the store. The live subscription's backlog is a relay's
-    /// newest few hundred wraps, so a Community past that (a few hundred
-    /// approval Grants will do it) folded from its newest editions alone, and
-    /// every Channel and Role defined before them was missing.
+    /// Read the Control Plane and the Guestbook whole into the store. The live
+    /// subscription's backlog is a relay's newest few hundred wraps, so a
+    /// Community past that (a few hundred approval Grants will do it) folded
+    /// from its newest editions alone, and every Channel and Role defined
+    /// before them was missing. Departures, Kicks and restoring a lost Join
+    /// all read the Guestbook whole (CORD-02 §5).
     async fn read_control_whole(&mut self) {
         let relays = self.relays();
         let wrap = Kind::Custom(kinds::WRAP);
         let authors = |streams: Vec<StreamKey>| streams.iter().map(|s| s.pk).collect::<Vec<PublicKey>>();
         self.b.pool.register_auth_keys(&relays, self.m.control_streams().into_iter().chain(self.m.guestbook_streams()).filter_map(|s| s.sk.map(Keys::new)).collect());
-        let since = Timestamp::from(now_ms() / 1000 - TIMEOUT_LOOKBACK_SECS);
         let reads = [
             ("control", Filter::new().kind(wrap).authors(authors(self.m.control_streams()))),
-            ("guestbook", Filter::new().kind(wrap).authors(authors(self.m.guestbook_streams())).since(since)),
+            ("guestbook", Filter::new().kind(wrap).authors(authors(self.m.guestbook_streams()))),
         ];
         for (plane, filter) in reads {
             for event in super::query_all(&self.b.pool, &relays, filter).await {
@@ -315,13 +321,78 @@ impl Community {
         }
     }
 
-    /// Hold a Guestbook wrap if it is a Timeout.
-    fn take_timeout(&mut self, wrap: &Event) {
-        let Some(stream) = self.m.guestbook_streams().into_iter().find(|s| s.pk == wrap.pubkey) else { return };
-        if let Ok(opened) = open_plane_wrap(wrap, &stream, Plane::Guestbook)
-            && opened.rumor.kind == kinds::TIMEOUT
-        {
-            self.hold_timeout(opened);
+    /// Open a Guestbook wrap and hold what it says; Timeouts go to their book.
+    fn take_guestbook(&mut self, wrap: &Event) -> Option<Opened> {
+        let stream = self.m.guestbook_streams().into_iter().find(|s| s.pk == wrap.pubkey)?;
+        let opened = open_plane_wrap(wrap, &stream, Plane::Guestbook).ok()?;
+        if opened.rumor.kind == kinds::TIMEOUT {
+            self.hold_timeout(opened.clone());
+        } else {
+            self.guestbook.insert(opened.wrap_id.clone(), opened.clone());
+        }
+        Some(opened)
+    }
+
+    /// How this Community's Guestbook is read, by the fold as it stands.
+    fn guestbook_opts<'a>(&'a self, can_kick: &'a concord::guestbook::CanKick<'a>, may_rotate: &'a dyn Fn(&str) -> bool) -> GuestbookOpts<'a> {
+        let (snapshot_authority_of, unrecorded) = self.m.guestbook_authorities();
+        GuestbookOpts {
+            now_ms: now_ms(),
+            banned: &self.folded.banned,
+            can_kick,
+            snapshot_authority_of,
+            unrecorded,
+            may_rotate,
+            live_pk: Some(self.m.current_guestbook_stream().pk_hex()),
+        }
+    }
+
+    /// Coalesce the Guestbook against the fold as it stands.
+    fn regroup(&mut self) {
+        let f = &self.folded;
+        let cid = self.id_bytes;
+        let can_kick = |actor: &str, target: &str, citation: Option<&concord::edition::Citation>, _ms: u64| f.may_kick(actor, target) && f.citation_satisfied(&cid, actor, citation);
+        let may_rotate = |pk: &str| pk == f.owner || (!f.banned.contains(pk) && f.roster.has(pk, perm::BAN));
+        let opts = self.guestbook_opts(&can_kick, &may_rotate);
+        let opened: Vec<Opened> = self.guestbook.values().cloned().collect();
+        let history = concord::guestbook::guestbook_history(&opened, &opts);
+        let members = concord::guestbook::coalesce(&opened, &opts);
+        self.history = history;
+        self.members = members;
+    }
+
+    /// When to date `me`'s Join, if the Guestbook read whole holds no state of
+    /// theirs (CORD-02 §5): see `concord::guestbook::join_to_restore`.
+    pub fn join_to_restore(&self, me: &str) -> Option<u64> {
+        let f = &self.folded;
+        let cid = self.id_bytes;
+        let can_kick = |actor: &str, target: &str, citation: Option<&concord::edition::Citation>, _ms: u64| f.may_kick(actor, target) && f.citation_satisfied(&cid, actor, citation);
+        let may_rotate = |pk: &str| pk == f.owner || (!f.banned.contains(pk) && f.roster.has(pk, perm::BAN));
+        let opts = self.guestbook_opts(&can_kick, &may_rotate);
+        let opened: Vec<Opened> = self.guestbook.values().cloned().collect();
+        concord::guestbook::join_to_restore(&opened, &opts, me, &f.owner)
+    }
+
+    /// Whether a Kick standing against `pk` postdates `since_ms`: the bot or a
+    /// puppet was removed after it last joined, not by an old Kick replayed.
+    pub fn kicked_since(&self, pk: &str, since_ms: u64) -> bool {
+        self.members.get(pk).is_some_and(|m| m.state == MemberState::Kick && m.ms >= since_ms)
+    }
+
+    /// Publish the bot's Join if the Guestbook holds no state of its own, dated
+    /// by the plane so two instances restoring it write one rumor.
+    async fn restore_bot_join(&mut self) {
+        let me = self.b.bot_hex();
+        let Some(ms) = self.join_to_restore(&me) else { return };
+        let rumor = concord::guestbook::join(&me, ms, None);
+        match self.publish(&rumor, Plane::Guestbook, &self.m.current_guestbook_stream(), &self.b.bot, WrapOptions::default()).await {
+            Ok(wrap) => {
+                let _ = self.b.db.store_wrap(&self.id, "guestbook", &wrap).await;
+                self.take_guestbook(&wrap);
+                self.regroup();
+                tracing::info!(community = %self.id, "restored the bridge's Join");
+            }
+            Err(e) => tracing::warn!(community = %self.id, error = %format!("{e:#}"), "could not restore the bridge's Join; retrying later"),
         }
     }
 
@@ -341,11 +412,12 @@ impl Community {
         })
     }
 
-    /// How Armada's readers judge a post in a Channel (CORD-03 §1, CORD-04 §8).
+    /// How Armada's readers judge a post in a Channel (CORD-03 §1, CORD-04 §8),
+    /// departures from the Guestbook included.
     pub fn judge(&self, channel_id: &str, opened: &Opened) -> Verdict {
         let post = Post { author: opened.author(), kind: opened.rumor.kind, ms: opened.ms, edited_ms: None, tags: &opened.rumor.tags };
         let public_until = self.m.public_until(&self.folded, channel_id);
-        judge_post(&self.folded, &self.id_bytes, channel_id, post, &self.timeouts(), now_ms(), public_until)
+        judge_post(&self.folded, &self.id_bytes, channel_id, post, &self.timeouts(), Some(&self.history), now_ms(), public_until)
     }
 
     /// Re-fold the Control Plane and recompute everything derived from it.
@@ -370,6 +442,7 @@ impl Community {
         }
         let f = &self.folded;
         self.timeouts.prune(|a| f.moderates_members(a));
+        self.regroup();
         self.channels = self.m.channels(Some(&self.folded));
         self.routes.clear();
         for ch in &self.channels {
@@ -400,8 +473,7 @@ impl Community {
         auth.extend(self.m.guestbook_streams().into_iter().filter_map(|s| s.sk.map(Keys::new)));
         want.push((PlaneSub::Guestbook, guestbook.clone(), vec![Filter::new().kind(wrap).authors(authors(&guestbook))]));
 
-        let mut rekey = vec![self.m.next_base_rekey_address()];
-        rekey.extend(self.m.channel_rekey_addresses().into_iter().map(|(g, _, _)| g));
+        let rekey: Vec<concord::derive::GroupKey> = self.rekey_addresses().into_iter().map(|(g, _)| g).collect();
         let rekey_pks: Vec<String> = rekey.iter().map(|g| g.pk_hex()).collect();
         auth.extend(rekey.iter().map(|g| g.keys.clone()));
         want.push((PlaneSub::Rekey, rekey_pks.clone(), vec![Filter::new().kind(wrap).authors(authors(&rekey_pks))]));
@@ -496,11 +568,20 @@ impl Community {
         Ok(())
     }
 
-    /// The bot's Guestbook Join at the current epoch.
+    /// The bot's Guestbook Join at the current epoch, stored so the first
+    /// whole read already counts it.
     pub async fn publish_bot_join(&self, invite: Option<(&str, &str)>) -> Result<()> {
         let rumor = concord::guestbook::join(&self.b.bot_hex(), now_ms(), invite);
-        self.publish(&rumor, Plane::Guestbook, &self.m.current_guestbook_stream(), &self.b.bot, WrapOptions::default()).await?;
+        let wrap = self.publish(&rumor, Plane::Guestbook, &self.m.current_guestbook_stream(), &self.b.bot, WrapOptions::default()).await?;
+        self.b.db.store_wrap(&self.id, "guestbook", &wrap).await?;
         Ok(())
+    }
+
+    /// Take a Guestbook wrap this bridge just published, as if it had arrived.
+    pub async fn on_own_guestbook(&mut self, wrap: &Event) {
+        let _ = self.b.db.store_wrap(&self.id, "guestbook", wrap).await;
+        self.take_guestbook(wrap);
+        self.regroup();
     }
 
     pub async fn save(&self) {
@@ -562,61 +643,92 @@ impl Community {
         if !self.b.db.store_wrap(&self.id, "guestbook", &event).await? {
             return Ok(());
         }
-        let Some(stream) = self.m.guestbook_streams().into_iter().find(|s| s.pk == event.pubkey) else { return Ok(()) };
-        let Ok(opened) = open_plane_wrap(&event, &stream, Plane::Guestbook) else { return Ok(()) };
+        let Some(opened) = self.take_guestbook(&event) else { return Ok(()) };
         if opened.rumor.kind == kinds::TIMEOUT {
-            self.hold_timeout(opened);
             return Ok(());
         }
-        if opened.rumor.kind != kinds::KICK {
-            return Ok(());
-        }
-        let Some(target) = opened.rumor.tag_value("p").map(str::to_owned) else { return Ok(()) };
-        let citation = concord::edition::Citation::from_tags(&opened.rumor.tags);
-        let f = &self.folded;
-        let authorized = f.may_kick(opened.author(), &target)
-            && f.citation_satisfied(&self.id_bytes, opened.author(), citation.as_ref());
-        if !authorized {
-            return Ok(());
-        }
-        if target == self.b.bot_hex() {
-            self.revoke("The bridge was kicked from this community on Armada.").await;
-        } else if let Ok(pk) = PublicKey::from_hex(&target) {
-            super::ghosts::remove_from_portals(self, &pk, "Kicked on Armada").await;
-        }
+        self.regroup();
+        self.on_departures().await;
         Ok(())
     }
 
+    /// Act on the Guestbook as coalesced: a Kick of the bot after it joined
+    /// revokes the bridge, and a kicked Armada member's ghost leaves the rooms.
+    /// Coalesced, so a Kick replayed from before a re-invite counts for nothing.
+    async fn on_departures(&mut self) {
+        if self.status != Status::Revoked && self.kicked_since(&self.b.bot_hex(), self.m.joined_at_ms) {
+            self.revoke("The bridge was kicked from this community on Armada.").await;
+            return;
+        }
+        let kicked: Vec<String> = self.members.values().filter(|m| m.state == MemberState::Kick).map(|m| m.pubkey.clone()).collect();
+        for hex in kicked {
+            if self.b.db.puppet_mxid(&hex).await.ok().flatten().is_some() {
+                continue;
+            }
+            if let Ok(pk) = PublicKey::from_hex(&hex) {
+                super::ghosts::remove_from_portals(self, &pk, "Kicked on Armada").await;
+            }
+        }
+    }
+
+    /// Every rekey address worth reading now: the next Refounding's, the held
+    /// epoch's own (for a lower sibling, CORD-06 §3), and each held private
+    /// Channel's next ones, with the Channel and epoch each was derived for.
+    fn rekey_addresses(&self) -> Vec<(concord::derive::GroupKey, Option<(String, u64)>)> {
+        let mut out = vec![(self.m.next_base_rekey_address(), None)];
+        out.extend(self.m.current_base_rekey_address().map(|g| (g, None)));
+        out.extend(self.m.channel_rekey_addresses().into_iter().map(|(g, ch, epoch)| (g, Some((ch, epoch)))));
+        out
+    }
+
+    /// Read every rekey address whole into the store: a Refounding that landed
+    /// while the bridge was down is found at start, not when a relay's backlog
+    /// happens to carry it.
+    async fn fetch_rotations(&mut self) {
+        let relays = self.relays();
+        let addresses = self.rekey_addresses();
+        self.b.pool.register_auth_keys(&relays, addresses.iter().map(|(g, _)| g.keys.clone()).collect());
+        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(addresses.iter().map(|(g, _)| g.pubkey()).collect::<Vec<_>>());
+        for event in super::query_all(&self.b.pool, &relays, filter).await {
+            let _ = self.b.db.store_wrap(&self.id, "rekey", &event).await;
+        }
+    }
+
     /// Re-read the rekey addresses we hold wraps for and adopt any rotation.
+    /// After the root moves, the new epoch's planes are read whole again and
+    /// its next rotation address fetched, so a run of Refoundings is followed
+    /// to its end.
     async fn try_rekeys(&mut self) {
-        let Ok(wraps) = self.b.db.wraps(&self.id, "rekey").await else { return };
-        loop {
-            let base = self.m.next_base_rekey_address();
-            let base_key: StreamKey = (&base).into();
-            let channel_addrs = self.m.channel_rekey_addresses();
+        for _ in 0..16 {
+            let Ok(wraps) = self.b.db.wraps(&self.id, "rekey").await else { return };
+            let next = self.m.next_base_rekey_address();
+            let current = self.m.current_base_rekey_address();
             let mut base_parsed = vec![];
+            let mut sibling_parsed = vec![];
             let mut channel_parsed = vec![];
             for w in &wraps {
-                if w.pubkey == base.pubkey() {
-                    if let Ok(o) = open_plane_wrap(w, &base_key, Plane::Rekey)
-                        && let Ok(p) = concord::rekey::parse_rekey(&o)
-                    {
-                        base_parsed.push(p);
-                    }
-                } else if let Some((g, _, _)) = channel_addrs.iter().find(|(g, _, _)| g.pubkey() == w.pubkey)
-                    && let Ok(o) = open_plane_wrap(w, &g.into(), Plane::Rekey)
-                    && let Ok(p) = concord::rekey::parse_rekey(&o)
-                {
-                    channel_parsed.push(p);
+                let open = |g: &concord::derive::GroupKey| open_plane_wrap(w, &g.into(), Plane::Rekey).ok().and_then(|o| concord::rekey::parse_rekey(&o).ok());
+                if w.pubkey == next.pubkey() {
+                    base_parsed.extend(open(&next));
+                } else if let Some(cur) = current.as_ref().filter(|c| c.pubkey() == w.pubkey) {
+                    sibling_parsed.extend(open(cur));
+                } else if let Some((g, ch, epoch)) = self.m.channel_rekey_addresses().into_iter().find(|(g, _, _)| g.pubkey() == w.pubkey) {
+                    // A rotation is for the epoch and Channel its address was derived for (CORD-06 §2).
+                    channel_parsed.extend(open(&g).filter(|p| p.new_epoch == epoch && p.scope_hex == ch));
                 }
             }
+            let mut root_moved = false;
             let mut changed = false;
+            if !self.dissolved && !sibling_parsed.is_empty() && self.m.heal_base_sibling(&concord::rekey::group_rotations(sibling_parsed), &self.folded, &self.b.bot) {
+                tracing::info!(community = %self.id, epoch = self.m.root_epoch, "converged on a lower sibling root");
+                root_moved = true;
+            }
             if !base_parsed.is_empty() && !self.dissolved {
                 let rotations = concord::rekey::group_rotations(base_parsed);
                 match self.m.apply_base_rotations(&rotations, &self.folded, &self.b.bot) {
                     RekeyOutcome::AdoptedRoot(epoch) => {
                         tracing::info!(community = %self.id, epoch, "adopted a Refounding");
-                        changed = true;
+                        root_moved = true;
                     }
                     RekeyOutcome::Excluded(epoch) => {
                         tracing::warn!(community = %self.id, epoch, "a Refounding excluded the bridge");
@@ -634,18 +746,43 @@ impl Community {
                     changed = true;
                 }
             }
-            if !changed {
+            if !(changed || root_moved) {
                 break;
             }
             self.save().await;
             self.refold();
-            self.refresh_access(false).await;
-            // A new epoch has an empty Guestbook until a snapshot or Join lands.
-            if let Err(e) = self.publish_bot_join(None).await {
-                tracing::warn!(community = %self.id, error = %e, "could not publish the bot's Join at the new epoch");
+            if root_moved {
+                self.reread_whole().await;
+                self.fetch_rotations().await;
+                self.restore_bot_join().await;
+            } else {
+                self.refresh_access(false).await;
             }
         }
         self.subscribe();
+    }
+
+    /// Read the Control Plane, the Guestbook and the access planes whole at
+    /// the root held, and fold them: a new epoch's compaction snapshot and its
+    /// deliveries are often past what a relay's live backlog holds.
+    async fn reread_whole(&mut self) {
+        self.read_control_whole().await;
+        if let Ok(wraps) = self.b.db.wraps(&self.id, "control").await {
+            for wrap in wraps {
+                if let Some(opened) = self.open_control(&wrap) {
+                    self.add_edition(opened);
+                }
+            }
+        }
+        if let Ok(wraps) = self.b.db.wraps(&self.id, "guestbook").await {
+            for wrap in wraps {
+                self.take_guestbook(&wrap);
+            }
+        }
+        self.refold();
+        self.take_staff_key().await;
+        self.read_access_whole().await;
+        self.refresh_access(true).await;
     }
 
     async fn on_rekey(&mut self, event: Event) -> Result<()> {
@@ -850,6 +987,10 @@ impl Community {
                     Ok(())
                 }
                 Msg::Tick => {
+                    // Retries a Join that failed to publish; nothing when one stands.
+                    if self.status != Status::Revoked {
+                        self.restore_bot_join().await;
+                    }
                     // Also heals a reconcile that failed partway (e.g. a homeserver error).
                     if self.status == Status::Active && let Err(e) = super::portals::reconcile(&mut self).await {
                         tracing::warn!(community = %self.id, error = %format!("{e:#}"), "reconcile failed");
@@ -913,8 +1054,12 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         channels: vec![],
         routes: HashMap::new(),
         timeouts: TimeoutBook::default(),
+        guestbook: HashMap::new(),
+        history: HashMap::new(),
+        members: HashMap::new(),
         access: Default::default(),
         role_setting: super::auto_role::RoleSetting::from_column(row.bridged_role.clone()),
+        grants_tried: HashSet::new(),
         portals: HashMap::new(),
         settings: HashMap::new(),
         dissolved: false,
@@ -942,9 +1087,23 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     if let Err(e) = c.load().await {
         tracing::error!(community = %c.id, error = %e, "failed to load community");
     }
-    // Bans that landed while the bridge was down.
+    // What landed while the bridge was down: a ban or Kick of the bridge
+    // itself, bans and Kicks of others, and a Join of its own lost since.
+    if c.status != Status::Revoked {
+        if c.folded.banned.contains(&c.b.bot_hex()) {
+            c.revoke("The bridge was banned from this community on Armada.").await;
+        } else if c.dissolved {
+            c.revoke("This community was dissolved by its owner on Armada.").await;
+        }
+    }
     let banned: Vec<String> = c.folded.banned.iter().cloned().collect();
     c.drop_banned(banned).await;
+    if c.status != Status::Revoked {
+        c.on_departures().await;
+    }
+    if c.status != Status::Revoked {
+        c.restore_bot_join().await;
+    }
     c.subscribe();
     if c.status == Status::Active
         && let Err(e) = super::portals::reconcile(&mut c).await

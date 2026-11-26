@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::community::Community;
 use super::posting::{PostRefused, with_tags};
+use concord::guestbook::MemberState;
 use concord::community::ChannelView;
 use super::{format, now_ms};
 use crate::config::Permission;
@@ -59,12 +60,17 @@ async fn puppet(c: &mut Community, mxid: &str) -> Result<Keys> {
         }
     }
 
-    if !c.b.db.puppet_joined(&c.id, &hex, c.m.root_epoch).await? {
-        let join = concord::guestbook::join(&hex, now_ms(), None);
-        c.publish(&join, Plane::Guestbook, &c.m.current_guestbook_stream(), &keys, WrapOptions::default()).await.context("puppet Join")?;
+    // Joined only while the Guestbook, read whole, holds no standing state of
+    // theirs: never over a Join (a Refounding's snapshot carries one across),
+    // and never over a moderator's Kick, which stands until they're let back.
+    let state = c.members.get(&hex).map(|m| m.state);
+    if !matches!(state, Some(MemberState::Join | MemberState::Kick)) {
+        let ms = if state == Some(MemberState::Refounded) { c.join_to_restore(&hex).unwrap_or_else(now_ms) } else { now_ms() };
+        let join = concord::guestbook::join(&hex, ms, None);
+        let wrap = c.publish(&join, Plane::Guestbook, &c.m.current_guestbook_stream(), &keys, WrapOptions::default()).await.context("puppet Join")?;
+        c.on_own_guestbook(&wrap).await;
         c.b.db.set_puppet_joined(&c.id, &hex, c.m.root_epoch).await?;
     }
-    c.grant_bridged_role(&hex).await;
     Ok(keys)
 }
 
@@ -136,7 +142,13 @@ pub async fn handle(c: &mut Community, event: Value) -> Result<()> {
 /// the relays while Matrix shows it as sent.
 async fn writable(c: &mut Community, portal: &PortalRow, sender: &str, keys: &Keys, kind: u16) -> Result<Option<ChannelView>> {
     let channel = c.channel(&portal.channel_id).cloned().context("channel is not readable")?;
-    match c.post_refusal(&channel, keys, kind) {
+    let mut refused = c.post_refusal(&channel, keys, kind);
+    // Let in the way a verification bot would: the bridged Role, where the
+    // refusal is for want of one (`/bridge role`).
+    if refused.as_ref().is_some_and(|r| r.awaiting || r.channel_wide) && c.grant_bridged_role(&keys.public_key().to_hex(), Some(&portal.channel_id)).await {
+        refused = c.post_refusal(&channel, keys, kind);
+    }
+    match refused {
         Some(refused) => {
             tell_refused(c, portal, sender, &refused).await;
             Ok(None)

@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use concord::control::{FoldedControl, seal_edition};
 use concord::grant::{GrantBlocked, grant_blocked, may_grant, plain_role_named, plan_grant, staff_key_from_grant};
-use concord::roles::Role;
+use concord::roles::{Role, perm};
 
 use super::community::Community;
 
@@ -94,25 +94,41 @@ impl Community {
     }
 
     /// Give `member` (a puppet) the bridged Role if they lack it and the bridge
-    /// may. A publish is tried once per (member, Role) per run, so a refused or
-    /// failed one isn't repeated on every message; a Grant the bridge may not
-    /// make yet is tried again once it may.
-    pub async fn grant_bridged_role(&mut self, member: &str) {
-        let Some(role) = self.bridged_role() else { return };
+    /// may, and, given a Channel, only if the Role lets them view and post
+    /// there: a Grant is a Control Plane edition, and one per Matrix user
+    /// who never needed it is how a plane outgrows a relay's answer. True when
+    /// a Grant was published now. Tried once per (member, Role) per run, so a
+    /// refused or failed one isn't repeated on every message; one the bridge
+    /// may not make yet is tried again once it may.
+    pub async fn grant_bridged_role(&mut self, member: &str, channel: Option<&str>) -> bool {
+        let Some(role) = self.bridged_role() else { return false };
         let f = &self.folded;
         if f.banned.contains(member) || f.roster.roles_of(member).any(|r| r.role_id == role.role_id) {
-            return;
+            return false;
+        }
+        if let Some(ch) = channel.filter(|_| f.ranked) {
+            let private = f.channels.get(ch).is_some_and(|c| c.private);
+            let lets = f.roster.role_channel_permissions(&role, ch, private);
+            if lets & (perm::VIEW_CHANNEL | perm::SEND_MESSAGES) != perm::VIEW_CHANNEL | perm::SEND_MESSAGES {
+                return false;
+            }
         }
         if let Some(blocked) = self.grant_blocked(&role) {
             tracing::debug!(community = %self.id, role = %role.name, ?blocked, "can't give a Matrix user the bridged role");
-            return;
+            return false;
         }
-        if self.seen.put(format!("grant:{member}:{}", role.role_id), ()).is_some() {
-            return;
+        if !self.grants_tried.insert(format!("{member}:{}", role.role_id)) {
+            return false;
         }
         match self.publish_grant(member, &role).await {
-            Ok(()) => tracing::info!(community = %self.id, %member, role = %role.name, "gave a Matrix user the bridged role"),
-            Err(e) => tracing::warn!(community = %self.id, %member, role = %role.name, error = %format!("{e:#}"), "couldn't give a Matrix user the bridged role"),
+            Ok(()) => {
+                tracing::info!(community = %self.id, %member, role = %role.name, "gave a Matrix user the bridged role");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(community = %self.id, %member, role = %role.name, error = %format!("{e:#}"), "couldn't give a Matrix user the bridged role");
+                false
+            }
         }
     }
 
@@ -133,7 +149,7 @@ impl Community {
         let Ok(puppets) = self.b.db.joined_puppets(&self.id, self.m.root_epoch).await else { return 0 };
         let mut given = 0;
         for pk in puppets {
-            self.grant_bridged_role(&pk).await;
+            self.grant_bridged_role(&pk, None).await;
             if self.folded.roster.roles_of(&pk).any(|r| r.role_id == role.role_id) {
                 given += 1;
             }
@@ -145,7 +161,7 @@ impl Community {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use concord::roles::{RoleScope, perm};
+    use concord::roles::RoleScope;
 
     fn folded() -> FoldedControl {
         let mut f = FoldedControl { owner: "aa".repeat(32), ranked: true, ..Default::default() };

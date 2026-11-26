@@ -13,7 +13,6 @@ pub mod portals;
 pub mod posting;
 pub mod to_armada;
 pub mod to_matrix;
-pub mod writer_keys;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

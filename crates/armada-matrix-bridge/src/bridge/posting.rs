@@ -25,7 +25,7 @@ use nostr::prelude::{Event, Keys};
 
 use super::community::Community;
 use super::now_ms;
-use super::writer_keys::{HeldWriters, UsableWriter, take_writer_deliveries, usable_writer};
+use concord::writer_keys::{HeldWriters, UsableWriter, take_writer_deliveries, usable_writer};
 
 /// Why the bridge declined to post for someone: Armada's readers would hold or
 /// collapse the post, so publishing it would only put a message on the relays
@@ -152,7 +152,7 @@ impl Community {
     pub fn writer_for(&mut self, channel_id: &str, author: &Keys, kind: u16) -> Option<UsableWriter> {
         let me = author.public_key().to_hex();
         let held = self.access.held.get(&me).cloned().unwrap_or_default();
-        if let Some(w) = usable_writer(&self.folded, &self.id_bytes, channel_id, &me, kind, &held) {
+        if let Some(w) = usable_writer(&self.folded, &self.id_bytes, channel_id, &me, kind, &held, Some(&self.history)) {
             return Some(w);
         }
         let taken = take_writer_deliveries(self.access.deliveries.get(channel_id)?, author, &self.id_bytes, &self.folded, channel_id, &held);
@@ -161,7 +161,7 @@ impl Community {
         }
         let held = self.access.held.entry(me.clone()).or_default();
         held.extend(taken);
-        usable_writer(&self.folded, &self.id_bytes, channel_id, &me, kind, held)
+        usable_writer(&self.folded, &self.id_bytes, channel_id, &me, kind, held, Some(&self.history))
     }
 
     /// Where a write of `kind` by `author` goes: the read address, or in a
@@ -187,6 +187,9 @@ impl Community {
         let pk = author.public_key().to_hex();
         if self.folded.banned.contains(&pk) {
             return Some(PostRefused { reason: "you are banned from the Armada community", channel_wide: false, awaiting: false });
+        }
+        if self.members.get(&pk).is_some_and(|m| m.state == concord::guestbook::MemberState::Kick) {
+            return Some(PostRefused { reason: "an Armada moderator removed you from the community", channel_wide: false, awaiting: false });
         }
         let locked = self.folded.restricting_ledger(&channel.id_hex).map(ledger_locked);
         // A writer posts at the writer address; the owner and a manager's posts

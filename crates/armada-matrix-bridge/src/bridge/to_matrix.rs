@@ -115,7 +115,8 @@ pub async fn live(c: &mut Community, event: Event) -> Result<()> {
     let Some(channel_id) = c.routes.get(&event.pubkey.to_hex()).cloned() else { return Ok(()) };
     let Some(channel) = c.channel(&channel_id) else { return Ok(()) };
     let Some(opened) = open_chat(c, channel, &event) else { return Ok(()) };
-    if opened.rumor.kind != kinds::TYPING || opened.author() == c.b.bot_hex() || !shown(c, &channel_id, &opened) {
+    // A member a Kick or Leave holds away isn't shown typing (Armada `typingSilenced`).
+    if opened.rumor.kind != kinds::TYPING || opened.author() == c.b.bot_hex() || !shown(c, &channel_id, &opened) || concord::guestbook::away_at(&c.history, opened.author(), now_ms()) {
         return Ok(());
     }
     let Some(portal) = c.portals.get(&channel_id).filter(|p| p.enabled) else { return Ok(()) };
