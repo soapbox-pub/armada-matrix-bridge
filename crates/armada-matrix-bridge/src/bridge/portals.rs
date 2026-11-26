@@ -79,19 +79,20 @@ async fn ensure_space(c: &mut Community) -> Result<String> {
     Ok(space)
 }
 
-/// The channels a space holds, in Armada's sidebar order. Voice channels
-/// carry no chat, so they get no room. On the ranked Roster a channel's place
-/// is its rank key under its Category's (CORD-03 §2, §4): uncategorized
-/// first, then each Category by its rank, unkeyed after keyed, id breaking
-/// ties. The legacy Roster keeps its `position`.
+/// The channels a space holds, in Armada's sidebar order. A voice channel's
+/// chat is readable and writable without joining the call (CORD-03 §2), so it
+/// gets a room like any other. On the ranked Roster a channel's place is its
+/// rank key under its Category's (CORD-03 §2, §4): uncategorized first, then
+/// each Category by its rank, unkeyed after keyed, the name's bytes then the
+/// id breaking ties. The legacy Roster keeps its `position`.
 pub fn space_channels(f: &FoldedControl, channels: &[ChannelView]) -> Vec<ChannelView> {
-    let mut out: Vec<ChannelView> = channels.iter().filter(|c| c.view.as_deref() != Some("voice")).cloned().collect();
+    let mut out: Vec<ChannelView> = channels.to_vec();
     if f.ranked {
         let live = |id: &Option<String>| id.as_ref().and_then(|id| f.categories.get(id)).filter(|c| !c.deleted);
         out.sort_by(|a, b| {
             let key = |c: &ChannelView| {
                 let cat = live(&c.category_id);
-                (cat.is_some(), cat.map(|k| k.position.is_none()), cat.and_then(|k| k.position.clone()), cat.map(|k| k.id_hex.clone()), c.rank.is_none(), c.rank.clone(), c.id_hex.clone())
+                (cat.is_some(), cat.map(|k| k.position.is_none()), cat.and_then(|k| k.position.clone()), cat.map(|k| k.id_hex.clone()), c.rank.is_none(), c.rank.clone(), c.name.clone(), c.id_hex.clone())
             };
             key(a).cmp(&key(b))
         });
@@ -234,8 +235,6 @@ pub async fn reconcile(c: &mut Community) -> Result<()> {
     for p in gone {
         let why = if c.folded.channels.get(&p.channel_id).is_some_and(|f| f.deleted) {
             "This channel was deleted on Armada."
-        } else if c.channel(&p.channel_id).is_some_and(|ch| ch.view.as_deref() == Some("voice")) {
-            "This is now a voice channel on Armada, which isn't bridged."
         } else {
             "The bridge can no longer read this channel on Armada."
         };
@@ -355,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ranked_space_follows_armadas_sidebar_and_leaves_out_voice() {
+    fn a_ranked_space_follows_armadas_sidebar_voice_included() {
         let f = ranked();
         let channels = [
             ch("11", Some("b"), Some("c1"), None),
@@ -367,7 +366,7 @@ mod tests {
             ch("77", Some("a"), None, None),
         ];
         let order: Vec<String> = space_channels(&f, &channels).into_iter().map(|c| c.name).collect();
-        assert_eq!(order, ["77", "33", "66", "44", "22", "11"]);
+        assert_eq!(order, ["77", "55", "33", "66", "44", "22", "11"]);
     }
 
     #[test]

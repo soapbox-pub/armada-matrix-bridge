@@ -519,6 +519,29 @@ impl Community {
         }
     }
 
+    /// Catch up on chat after downtime: every chat address read whole from the
+    /// cursor, oldest first. The live subscription's backlog is a relay's
+    /// newest few hundred, so a busy community's posts from a long outage
+    /// were skipped without a word.
+    async fn catch_up(&mut self) {
+        let Some(since) = self.chat_since() else { return };
+        let authors: Vec<PublicKey> = self.routes.keys().filter_map(|pk| PublicKey::from_hex(pk).ok()).collect();
+        if authors.is_empty() || self.status != Status::Active {
+            return;
+        }
+        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(authors).since(Timestamp::from(since));
+        let mut events = super::query_all(&self.b.pool, &self.relays(), filter).await;
+        events.sort_by_key(|e| e.created_at);
+        tracing::info!(community = %self.id, count = events.len(), "catching up on chat");
+        for event in events {
+            let created = event.created_at.as_secs();
+            if let Err(e) = super::to_matrix::handle_backfill(self, event).await {
+                tracing::debug!(community = %self.id, error = %format!("{e:#}"), "a caught-up post failed");
+            }
+            self.chat_cursor = Some(created.max(self.chat_cursor.unwrap_or(0)));
+        }
+    }
+
     fn chat_since(&self) -> Option<u64> {
         self.chat_cursor.map(|c| c.saturating_sub(60))
     }
@@ -1137,6 +1160,7 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     if c.status != Status::Revoked {
         c.restore_bot_join().await;
     }
+    c.catch_up().await;
     c.subscribe();
     if c.status == Status::Active
         && let Err(e) = super::portals::reconcile(&mut c).await

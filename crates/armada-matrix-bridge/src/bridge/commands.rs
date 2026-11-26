@@ -411,6 +411,11 @@ pub async fn armada(c: &mut Community, opened: &Opened, channel_id: &str) -> Res
             c.revoke("An Armada admin revoked the bridge.").await;
             "The Matrix bridge is revoked. Messages are no longer bridged.".into()
         }
+        // Bridging a channel shows it to everyone in the Matrix room; only
+        // someone who can see it on Armada may decide that.
+        "include" if c.folded.ranked && author != c.folded.owner && c.folded.channel_permissions(&author, channel_id) & concord::roles::perm::VIEW_CHANNEL == 0 => {
+            "Only members who can see this channel can bridge it to Matrix.".into()
+        }
         "include" | "exclude" => {
             let enabled = action == "include";
             c.b.db.set_channel_setting(&c.id, channel_id, enabled, &author).await?;

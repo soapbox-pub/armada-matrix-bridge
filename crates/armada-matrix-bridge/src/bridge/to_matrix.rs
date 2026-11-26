@@ -66,6 +66,11 @@ pub async fn handle(c: &mut Community, event: Event) -> Result<()> {
     handle_inner(c, event, false, false).await
 }
 
+/// A post from history, caught up rather than live: never a command.
+pub async fn handle_backfill(c: &mut Community, event: Event) -> Result<()> {
+    handle_inner(c, event, true, false).await
+}
+
 /// The most chat wraps kept waiting per Channel, per author, and in bytes
 /// over a community (CORD-03 §1's caps on held posts).
 const WAITING_PER_CHANNEL: usize = 500;
@@ -317,6 +322,12 @@ async fn message(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Resu
         text = text.replace(&m.url, "");
     }
     if let Some(subject) = rumor.tag_value("subject").filter(|s| !s.is_empty()) {
+        // A title caps at 256 bytes; a receiver cuts a longer one (CORD-03 §3).
+        let mut end = subject.len().min(256);
+        while !subject.is_char_boundary(end) {
+            end -= 1;
+        }
+        let subject = &subject[..end];
         text = format!("**{subject}**\n\n{text}");
     }
     if rumor.kind == kinds::POLL {
