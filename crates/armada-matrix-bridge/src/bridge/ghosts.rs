@@ -98,8 +98,31 @@ pub async fn ensure_in_room(b: &Bridge, mxid: &str, room: &str) -> Result<()> {
 /// Ensure the ghost exists and is in `room`; returns its MXID.
 pub async fn ready(c: &Community, pk: &PublicKey, room: &str) -> Result<String> {
     let mxid = ensure(&c.b, pk, &c.relays()).await?;
+    let joined = c.b.db.is_room_member(room, &mxid).await?;
     ensure_in_room(&c.b, &mxid, room).await?;
+    if !joined && c.nicknames.contains_key(&pk.to_hex()) {
+        show_nickname(c, pk, room).await;
+    }
     Ok(mxid)
+}
+
+/// The name a ghost goes by in one room: the member's Nickname in this
+/// community (CORD-04 §10), else their profile name. A ghost is shared by
+/// every community, so a Nickname is set per room, never on the profile.
+pub async fn show_nickname(c: &Community, pk: &PublicKey, room: &str) {
+    let mxid = c.b.ghost_mxid(pk);
+    let row = c.b.db.ghost(&pk.to_hex()).await.ok().flatten();
+    let name = match c.nicknames.get(&pk.to_hex()) {
+        Some(nick) => format!("{nick}{}", c.b.config.bridge.ghost_name_suffix),
+        None => row.as_ref().and_then(|g| g.displayname.clone()).unwrap_or_else(|| fallback_name(pk)),
+    };
+    let mut content = serde_json::json!({ "membership": "join", "displayname": name });
+    if let Some(mxc) = row.and_then(|g| g.avatar_mxc) {
+        content["avatar_url"] = serde_json::json!(mxc);
+    }
+    if let Err(e) = c.b.mx.set_state(As::user(&mxid), room, "m.room.member", &mxid, &content).await {
+        tracing::debug!(%mxid, %room, error = %e, "couldn't set a ghost's name in a room");
+    }
 }
 
 /// Kick a ghost out of every portal (a kick or ban on Armada).

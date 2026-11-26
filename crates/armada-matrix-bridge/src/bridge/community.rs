@@ -161,6 +161,8 @@ pub struct Community {
     /// Each member's Guestbook entries in order, and their final state.
     pub history: GuestbookHistory,
     pub members: HashMap<String, Coalesced>,
+    /// The Nicknames members go by here (CORD-04 §10), from the live epoch.
+    pub nicknames: HashMap<String, String>,
     pub access: super::posting::AccessBook,
     /// Chat not shown yet that may be: judged again as things move.
     pub waiting: super::to_matrix::Waiting,
@@ -359,8 +361,29 @@ impl Community {
         let opened: Vec<Opened> = self.guestbook.values().cloned().collect();
         let history = concord::guestbook::guestbook_history(&opened, &opts);
         let members = concord::guestbook::coalesce(&opened, &opts);
+        let live = self.m.current_guestbook_stream().pk_hex();
+        let here: Vec<Opened> = opened.into_iter().filter(|e| e.stream_pk == live).collect();
+        let nicknames = concord::guestbook::fold_nicknames(&here, now_ms(), &f.banned, &self.timeouts(), |actor, target, citation| {
+            concord::guestbook::may_name(f, actor, target) && (actor == target || f.citation_satisfied(&cid, actor, citation))
+        });
         self.history = history;
         self.members = members;
+        self.nicknames = nicknames;
+    }
+
+    /// Show changed Nicknames on Matrix, as each ghost's name in the rooms it's in.
+    async fn rename_ghosts(&mut self, before: &HashMap<String, String>) {
+        let changed: Vec<String> =
+            self.nicknames.keys().chain(before.keys()).filter(|pk| self.nicknames.get(*pk) != before.get(*pk)).cloned().collect::<HashSet<_>>().into_iter().collect();
+        for hex in changed {
+            let Ok(pk) = PublicKey::from_hex(&hex) else { continue };
+            let rooms: Vec<String> = self.portals.values().map(|p| p.room_id.clone()).collect();
+            for room in rooms {
+                if self.b.db.is_room_member(&room, &self.b.ghost_mxid(&pk)).await.unwrap_or(false) {
+                    super::ghosts::show_nickname(self, &pk, &room).await;
+                }
+            }
+        }
     }
 
     /// When to date `me`'s Join, if the Guestbook read whole holds no state of
@@ -632,7 +655,9 @@ impl Community {
         let was_banned = self.folded.banned.contains(&self.b.bot_hex());
         let banned_before = self.folded.banned.clone();
         let ledgers_before = self.folded.writers.clone();
+        let nicknames_before = self.nicknames.clone();
         self.refold();
+        self.rename_ghosts(&nicknames_before).await;
         self.take_staff_key().await;
         self.refresh_access(false).await;
         self.subscribe();
@@ -682,7 +707,9 @@ impl Community {
         if opened.rumor.kind == kinds::TIMEOUT {
             return Ok(());
         }
+        let nicknames_before = self.nicknames.clone();
         self.regroup();
+        self.rename_ghosts(&nicknames_before).await;
         self.on_departures().await;
         // A departure ends a writer's standing from when it happened (CORD-03 §1).
         let departed = match opened.rumor.kind {
@@ -1107,6 +1134,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         guestbook: HashMap::new(),
         history: HashMap::new(),
         members: HashMap::new(),
+        nicknames: HashMap::new(),
         access: Default::default(),
         waiting: Default::default(),
         role_setting: super::auto_role::RoleSetting::from_column(row.bridged_role.clone()),
