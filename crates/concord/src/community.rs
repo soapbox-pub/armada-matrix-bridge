@@ -377,7 +377,15 @@ impl Membership {
                 });
                 channel_streams.into_iter().chain(public_era.into_iter().flatten()).collect()
             } else {
-                root_streams.into_iter().chain(channel_streams).collect()
+                // The earlier planes its metadata publishes (CORD-03 §2), last,
+                // so a held plane of the same epoch sorts ahead of them.
+                let mut streams: Vec<ChannelStream> = root_streams.into_iter().chain(channel_streams).collect();
+                for p in published_history(&def.raw) {
+                    if !streams.iter().any(|s| s.key.pubkey() == p.key.pubkey()) {
+                        streams.push(p);
+                    }
+                }
+                streams
             };
             let field = |k: &str| opened.as_ref().and_then(|o| o.metadata.get(k)).and_then(serde_json::Value::as_str).map(str::to_owned);
             let name = match (&opened, held) {
@@ -836,6 +844,26 @@ impl Membership {
     }
 }
 
+/// At most this many published planes (CORD-03 §2).
+pub const MAX_HISTORY: usize = 128;
+
+/// The earlier planes a Public Channel's metadata publishes as `history`
+/// (CORD-03 §2, Armada `publishedHistory`), each by its own secret: an entry
+/// that isn't `[epoch < 2^53, "<64 hex secret>"]` names nothing.
+pub fn published_history(meta: &serde_json::Value) -> Vec<ChannelStream> {
+    let Some(entries) = meta.get("history").and_then(serde_json::Value::as_array) else { return vec![] };
+    entries
+        .iter()
+        .filter_map(|e| {
+            let [epoch, secret] = e.as_array()?.as_slice() else { return None };
+            let epoch = epoch.as_u64().filter(|e| *e < (1 << 53))?;
+            let sk = nostr::prelude::SecretKey::from_slice(&hex32(secret.as_str().filter(|s| crate::is_hex64(s))?)?).ok()?;
+            Some(ChannelStream { epoch, key: GroupKey::from_secret(sk), retired_at: None })
+        })
+        .take(MAX_HISTORY)
+        .collect()
+}
+
 fn private_streams(h: &PrivateChannelKey, id: &Bytes32) -> Vec<ChannelStream> {
     std::iter::once(ChannelStream { epoch: h.epoch, key: channel_group_key(&b32(&h.key), id, h.epoch), retired_at: None })
         .chain(h.priors.iter().filter_map(|p| {
@@ -1082,5 +1110,26 @@ mod anchor_tests {
         let forger = Keys::generate();
         let forged = build_metadata_edition(&m.id(), &serde_json::json!({ "name": "t" }), &EditionMeta::first(&forger.public_key().to_hex(), None)).unwrap();
         assert_eq!(authenticate_root(&m, &editions(&m, &[(&forged, &forger)])), RootVerdict::Forged);
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn a_public_channels_published_planes_are_read_after_its_own() {
+        let m = Membership::mint("t", &"aa".repeat(32), vec![], 0);
+        let chan = "c3".repeat(32);
+        let secret = "11".repeat(32);
+        let raw = serde_json::json!({ "name": "c", "private": false, "history": [[3, secret], [4, "not hex"], "junk"] });
+        let mut f = FoldedControl { owner: m.owner.clone(), ..Default::default() };
+        f.channels.insert(chan.clone(), crate::control::FoldedChannel { channel_id_hex: chan.clone(), name: "c".into(), raw, ..Default::default() });
+        let view = m.channels(Some(&f)).into_iter().find(|c| c.id_hex == chan).unwrap();
+        assert_eq!(view.streams.len(), 2, "its root plane, then the one well-formed published plane");
+        assert_eq!(view.streams[1].epoch, 3);
+        assert_eq!(view.current().epoch, 0, "writes still go to the root plane");
+        let sk = nostr::prelude::SecretKey::from_slice(&hex32(&secret).unwrap()).unwrap();
+        assert_eq!(view.streams[1].key.pubkey(), GroupKey::from_secret(sk).pubkey());
     }
 }
