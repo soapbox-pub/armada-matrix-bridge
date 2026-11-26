@@ -675,19 +675,72 @@ impl Membership {
         true
     }
 
+    /// The Private Channels `me`'s rekey walk follows that no key reached yet
+    /// (Armada `walkTargets`): ones the fold lets them read, sealed, from the
+    /// sealed head's epoch (CORD-03 §2). A Channel converted from public is one,
+    /// and the rotation that minted it carries every reader it let in. A cut is
+    /// never walked back below. `(channel id, first epoch walked)`.
+    pub fn keyless_targets(&self, folded: &FoldedControl, me: &str) -> Vec<(String, u64)> {
+        if !folded.ranked || folded.banned.contains(me) {
+            return vec![];
+        }
+        folded
+            .channels
+            .values()
+            .filter(|c| c.private && !c.deleted && c.sealed.is_some() && !self.private_channels.iter().any(|h| h.id == c.channel_id_hex))
+            .filter(|c| me == folded.owner || folded.roster.channel_permissions(&folded.owner, me, &c.channel_id_hex, true) & perm::VIEW_CHANNEL != 0)
+            .map(|c| {
+                let sealed = c.sealed.as_ref().map_or(1, |s| s.epoch.max(1));
+                let cut = self.channel_cuts.iter().filter(|(id, _)| *id == c.channel_id_hex).map(|(_, e)| *e).max().unwrap_or(0);
+                (c.channel_id_hex.clone(), sealed.max(cut))
+            })
+            .collect()
+    }
+
+    /// [`Membership::channel_rekey_addresses`] and the addresses of the
+    /// [`Membership::keyless_targets`], from their first epoch.
+    pub fn channel_rekey_addresses_with(&self, folded: &FoldedControl, me: &str) -> Vec<(GroupKey, String, u64)> {
+        let mut out = self.channel_rekey_addresses();
+        for (ch, from) in self.keyless_targets(folded, me) {
+            let id = b32(&ch);
+            for r in &self.held_roots {
+                for epoch in from..from + rekey::CHANNEL_REKEY_LOOKAHEAD {
+                    out.push((channel_rekey_group_key(&b32(&r.key), &id, epoch), ch.clone(), epoch));
+                }
+            }
+        }
+        out
+    }
+
     /// Process private Channel rotations (CORD-06 §2), walking each channel's
-    /// epochs ascending. Returns `(channel id, adopted epoch or None if cut)`.
+    /// epochs ascending, held ones from the epoch after their key and keyless
+    /// ones from their sealed head's. Returns `(channel id, adopted epoch or
+    /// None if cut)`.
+    ///
+    /// Adoption needs an unbroken `prevcommit` chain from the key held; a
+    /// keyless walk has nothing to check, so it adopts on authority and the
+    /// blob's binding, and the seal is what authenticates a key at its epoch.
+    /// A rotation from the owner or a MANAGE_CHANNELS holder committing to
+    /// `(n − 1, root)` is a public Channel made private, and extends the chain
+    /// for a holder of an earlier private era's key too (CORD-03 §2).
     pub fn apply_channel_rotations(&mut self, rotations: &[Rotation], folded: &FoldedControl, me: &nostr::prelude::Keys) -> Vec<(String, Option<u64>)> {
         let me_hex = me.public_key().to_hex();
         let cid = self.id();
+        let roots: Vec<(u64, Bytes32)> = self.held_roots.iter().map(|r| (r.epoch, b32(&r.key))).collect();
+        // (channel id, key held and its epoch, first epoch walked)
+        type Target = (String, Option<(Bytes32, u64)>, u64);
+        let mut targets: Vec<Target> =
+            self.private_channels.iter().map(|c| (c.id.clone(), Some((b32(&c.key), c.epoch)), c.epoch + 1)).collect();
+        targets.extend(self.keyless_targets(folded, &me_hex).into_iter().map(|(id, from)| (id, None, from)));
         let mut changes = vec![];
         let mut cuts = vec![];
-        for ch in &mut self.private_channels {
+        let mut adoptions: Vec<(String, Bytes32, u64, Vec<PriorKey>)> = vec![];
+        for (ch_id, held, from) in targets {
             let mut sets: Vec<&Rotation> = rotations
                 .iter()
                 .filter(|s| {
-                    s.scope_hex == ch.id
-                        && s.new_epoch > ch.epoch
+                    s.scope_hex == ch_id
+                        && s.new_epoch >= from
                         && s.new_epoch == s.prev_epoch + 1
                         && s.is_complete()
                         && !folded.banned.contains(&s.rotator)
@@ -700,8 +753,13 @@ impl Membership {
                 continue;
             }
             sets.sort_by_key(|s| s.new_epoch);
-            let id = b32(&ch.id);
-            let (mut chain_epoch, mut chain_key) = (ch.epoch, b32(&ch.key));
+            let id = b32(&ch_id);
+            let sealed = folded.channels.get(&ch_id).and_then(|c| c.sealed.as_ref());
+            let converts = |s: &Rotation| {
+                (s.rotator == folded.owner || folded.roster.is_authorized(&s.rotator, &folded.owner, perm::MANAGE_CHANNELS))
+                    && roots.iter().any(|(_, k)| s.continues_from(s.prev_epoch, k) == Continuity::Ok)
+            };
+            let mut chain: Option<(Bytes32, u64)> = held;
             let mut adopted: Option<(Bytes32, u64)> = None;
             let mut excluded_at: Option<u64> = None;
             let mut stepped: Vec<PriorKey> = vec![];
@@ -711,28 +769,34 @@ impl Membership {
                 let mut key_here: Option<(Bytes32, u64)> = None;
                 let mut addressed = false;
                 for set in sets.iter().filter(|s| s.new_epoch == epoch) {
-                    let Some(blob) = rekey::my_locator(&set.rotator, &me_hex, &ch.id, epoch).and_then(|l| set.find_blob(&l)) else { continue };
+                    let Some(blob) = rekey::my_locator(&set.rotator, &me_hex, &ch_id, epoch).and_then(|l| set.find_blob(&l)) else { continue };
                     addressed = true;
-                    if set.continues_from(chain_epoch, &chain_key) != Continuity::Ok {
+                    if let Some((k, e)) = chain
+                        && set.continues_from(e, &k) != Continuity::Ok
+                        && !converts(set)
+                    {
                         continue;
                     }
                     let Ok(rotator) = nostr::prelude::PublicKey::from_hex(&set.rotator) else { continue };
-                    if let Ok(k) = rekey::open_blob(blob, me.secret_key(), &rotator).and_then(|p| rekey::decode_channel_blob(&p, &id, epoch)) {
-                        let at = set.published_ms();
-                        key_here = Some(match key_here {
-                            Some((prev, prev_at)) => (prev.min(k), prev_at.min(at)),
-                            None => (k, at),
-                        });
+                    let Ok(k) = rekey::open_blob(blob, me.secret_key(), &rotator).and_then(|p| rekey::decode_channel_blob(&p, &id, epoch)) else { continue };
+                    if chain.is_none() && crate::delivery::access_key_refuted(sealed, &id, epoch, &k) {
+                        continue;
                     }
+                    let at = set.published_ms();
+                    key_here = Some(match key_here {
+                        Some((prev, prev_at)) => (prev.min(k), prev_at.min(at)),
+                        None => (k, at),
+                    });
                 }
                 if let Some((k, at)) = key_here {
-                    stepped.insert(0, PriorKey { key: to_hex(&chain_key), epoch: chain_epoch, retired_at: Some(at / 1000) });
+                    if let Some((ck, ce)) = chain {
+                        stepped.insert(0, PriorKey { key: to_hex(&ck), epoch: ce, retired_at: Some(at / 1000) });
+                    }
                     adopted = Some((k, epoch));
-                    chain_epoch = epoch;
-                    chain_key = k;
+                    chain = Some((k, epoch));
                     continue;
                 }
-                if addressed {
+                if addressed || held.is_none() {
                     continue;
                 }
                 if sets.iter().filter(|s| s.new_epoch == epoch).any(|s| {
@@ -743,18 +807,25 @@ impl Membership {
             }
             match (adopted, excluded_at) {
                 (Some((k, epoch)), ex) if ex.is_none_or(|x| epoch > x) => {
-                    let mut priors = stepped;
-                    priors.append(&mut ch.priors);
-                    ch.priors = priors;
-                    ch.key = to_hex(&k);
-                    ch.epoch = epoch;
-                    changes.push((ch.id.clone(), Some(epoch)));
+                    adoptions.push((ch_id.clone(), k, epoch, stepped));
+                    changes.push((ch_id, Some(epoch)));
                 }
                 (_, Some(x)) => {
-                    cuts.push((ch.id.clone(), x));
-                    changes.push((ch.id.clone(), None));
+                    cuts.push((ch_id.clone(), x));
+                    changes.push((ch_id, None));
                 }
                 _ => {}
+            }
+        }
+        for (id, k, epoch, mut stepped) in adoptions {
+            match self.private_channels.iter_mut().find(|c| c.id == id) {
+                Some(ch) => {
+                    stepped.append(&mut ch.priors);
+                    ch.priors = stepped;
+                    ch.key = to_hex(&k);
+                    ch.epoch = epoch;
+                }
+                None => self.private_channels.push(PrivateChannelKey { id, key: to_hex(&k), epoch, name: String::new(), priors: stepped }),
             }
         }
         for (id, epoch) in cuts {
@@ -918,6 +989,45 @@ mod rotation_tests {
         assert_eq!(m.apply_base_rotations(&cut, &f, &me), RekeyOutcome::Nothing, "it can't remove anyone either");
         let full = rotation(&m, &moderator, &[(&me, blob(&m, 1, &random32(), 104)), (&owner, blob(&m, 1, &random32(), 104))], None);
         assert_eq!(m.apply_base_rotations(&full, &f, &me), RekeyOutcome::AdoptedRoot(1));
+    }
+
+    /// A public Channel converted to private: its first sealed head at epoch
+    /// 1, the converter's rotation at 1 committing to (0, root).
+    #[test]
+    fn a_converted_channel_is_walked_keyless_and_taken_from_its_rotation() {
+        let (m0, owner, me, mut f) = world();
+        let mut m = m0;
+        let chan_hex = "c7".repeat(32);
+        let chan = b32(&chan_hex);
+        let key = [5u8; 32];
+        let meta = serde_json::Map::from_iter([("name".to_owned(), serde_json::Value::String("ops".into()))]);
+        let content = crate::channel_seal::seal_channel_metadata(&meta, &key, &chan, 1, None, Some(&owner.public_key().to_hex())).unwrap();
+        let sealed: serde_json::Value = serde_json::from_str(&content).unwrap();
+        f.ranked = true;
+        f.roster.everyone = Some(perm::EVERYONE_DEFAULT);
+        let sealed_meta = crate::channel_seal::SealedChannelMeta { epoch: 1, sealed: sealed["sealed"].as_str().unwrap().to_owned(), prev_hex: None };
+        f.channels.insert(chan_hex.clone(), crate::control::FoldedChannel { channel_id_hex: chan_hex.clone(), name: String::new(), private: true, sealed: Some(sealed_meta), ..Default::default() });
+        assert!(m.keyless_targets(&f, &me.public_key().to_hex()).is_empty(), "not let in");
+        f.roster.overwrites.push(crate::roles::Overwrite {
+            scope: chan_hex.clone(),
+            target: crate::roles::OverwriteTarget::Member(me.public_key().to_hex()),
+            allow: perm::VIEW_CHANNEL,
+            deny: 0,
+        });
+        assert_eq!(m.keyless_targets(&f, &me.public_key().to_hex()), vec![(chan_hex.clone(), 1)]);
+        assert!(m.channel_rekey_addresses_with(&f, &me.public_key().to_hex()).iter().any(|(_, c, e)| *c == chan_hex && *e == 1));
+
+        let root = m.root_key();
+        let rotate = |new_key: &Bytes32| {
+            let rumors = rekey::build_channel_rotation(&owner, &chan, 1, 0, &root, new_key, &[me.public_key().to_hex()], 10_000, None).unwrap();
+            let address: StreamKey = (&channel_rekey_group_key(&root, &chan, 1)).into();
+            let parsed = rumors.iter().map(|r| parse_rekey(&open_plane_wrap(&seal_and_wrap(r, Plane::Rekey, &address, &owner, WrapOptions::default()).unwrap(), &address, Plane::Rekey).unwrap()).unwrap()).collect();
+            group_rotations(parsed)
+        };
+        // A key the seal doesn't open is someone's own, not the Channel's.
+        assert!(m.apply_channel_rotations(&rotate(&[6; 32]), &f, &me).is_empty());
+        assert_eq!(m.apply_channel_rotations(&rotate(&key), &f, &me), vec![(chan_hex.clone(), Some(1))]);
+        assert_eq!(m.private_channels[0].key, to_hex(&key));
     }
 
     #[test]
