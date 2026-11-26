@@ -773,6 +773,41 @@ fn private_streams(h: &PrivateChannelKey, id: &Bytes32) -> Vec<ChannelStream> {
         .collect()
 }
 
+/// Whether a bundle's root is the Community's own (CORD-05 §1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootVerdict {
+    Anchored,
+    /// The plane answered and holds no anchor: a root of someone else's choosing.
+    Forged,
+    /// Nothing was read: the join waits, never waved through.
+    Unread,
+}
+
+/// Authenticate a bundle's root before persisting a join (CORD-05 §1): at
+/// epoch 0 the owner's genesis metadata edition (`vsk 0`, its `eid` the
+/// `community_id`) opens under the delivered keys; on a rotated plane,
+/// where compaction may leave no owner-signed metadata head, the
+/// Community-bound metadata head and at least one owner-signed edition do.
+/// `editions` are those opened at `m`'s current Control Plane address; an
+/// empty read defers. Bundle fields that ride in every invite and outlive
+/// removal would otherwise seat a joiner on planes an attacker controls.
+pub fn authenticate_root(m: &Membership, editions: &[crate::edition::Edition]) -> RootVerdict {
+    let here = m.current_control_stream().pk_hex();
+    let at: Vec<&crate::edition::Edition> = editions.iter().filter(|e| e.opened.stream_pk == here).collect();
+    if at.is_empty() {
+        return RootVerdict::Unread;
+    }
+    let cid = m.id();
+    let metadata = |e: &&&crate::edition::Edition| e.vsk == crate::kinds::VSK_METADATA && e.entity_id == cid;
+    let anchored = if m.root_epoch == 0 {
+        at.iter().any(|e| metadata(&e) && e.author == m.owner)
+    } else {
+        let bound = crate::derive::edition_binding(&cid);
+        at.iter().any(|e| metadata(&e) && e.binding == Some(bound)) && at.iter().any(|e| e.author == m.owner)
+    };
+    if anchored { RootVerdict::Anchored } else { RootVerdict::Forged }
+}
+
 #[cfg(test)]
 mod rotation_tests {
     use super::*;
@@ -907,5 +942,35 @@ mod rotation_tests {
         assert_eq!((m.root.clone(), m.root_epoch), (to_hex(&low), 1));
         assert_eq!(m.held_roots[0].key, to_hex(&low));
         assert_eq!(m.held_roots[0].control_pk, m.control_pk);
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+    use crate::control::{build_metadata_edition, seal_edition};
+    use crate::edition::{EditionMeta, parse_edition};
+    use crate::kinds::Plane;
+    use crate::stream::open_plane_wrap;
+    use nostr::prelude::Keys;
+
+    fn editions(m: &Membership, rumors: &[(&crate::rumor::Rumor, &Keys)]) -> Vec<crate::edition::Edition> {
+        let w = m.control_write_stream().unwrap();
+        rumors.iter().map(|(r, k)| parse_edition(open_plane_wrap(&seal_edition(r, &w, k).unwrap(), &m.current_control_stream(), Plane::Control).unwrap()).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_root_is_taken_only_with_the_owners_genesis_under_it() {
+        let owner = Keys::generate();
+        let m = Membership::mint("t", &owner.public_key().to_hex(), vec![], 0);
+        let owner_hex = owner.public_key().to_hex();
+        let genesis = build_metadata_edition(&m.id(), &serde_json::json!({ "name": "t" }), &EditionMeta::first(&owner_hex, None)).unwrap();
+        assert_eq!(authenticate_root(&m, &[]), RootVerdict::Unread);
+        assert_eq!(authenticate_root(&m, &editions(&m, &[(&genesis, &owner)])), RootVerdict::Anchored);
+        // An ex-member pairs the real identity with a root of their own, and
+        // re-signs a metadata edition there: not the owner's.
+        let forger = Keys::generate();
+        let forged = build_metadata_edition(&m.id(), &serde_json::json!({ "name": "t" }), &EditionMeta::first(&forger.public_key().to_hex(), None)).unwrap();
+        assert_eq!(authenticate_root(&m, &editions(&m, &[(&forged, &forger)])), RootVerdict::Forged);
     }
 }
