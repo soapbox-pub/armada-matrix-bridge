@@ -51,7 +51,8 @@ Either way:
 | Typing (kind 23311) | Typing |
 | Poll (kind 1068) | Text summary |
 | Disappearing messages (CORD-08) | Redacted on Matrix when they expire on Armada |
-| Kick or ban of a member | Their Armada user is removed from the rooms |
+| Kick or ban of a member | Their Armada user is removed from the rooms; a ban also redacts what they posted |
+| Nickname (CORD-04 §10) | Their Armada user's name in that community's rooms |
 | Channels, names, order, community name/description/icon | Rooms, names, space order, space name/topic/avatar |
 
 Every Matrix → Armada message carries a NIP-48 `proxy` tag linking back to its
@@ -236,22 +237,34 @@ The workspace has three crates.
 - **`crates/relay-pool`** is a Nostr relay pool.
   - It answers NIP-42 for every derived stream key, which relays that gate
     gift wraps require.
-  - It keeps subscriptions alive across reconnects.
+  - It keeps subscriptions alive across reconnects, packs them into a few
+    REQs per connection, and re-sends one a relay closed for a transient
+    reason. Shared with armada-discord-bridge.
 - **`crates/armada-matrix-bridge`** is the appservice. Each community is one actor
   task, so its Nostr traffic and its Matrix rooms are handled in a single order.
-  - **Startup:** the bridge folds the stored Control Plane, subscribes to every
-    plane it holds keys for, and reconciles the space with the fold.
+  - **Joining:** before joining, it checks the invite's root against the
+    owner's anchor on the community's own plane (CORD-05 §1), and refuses a
+    community that banned it or was dissolved.
+  - **Startup:** the bridge reads the Control Plane, the Guestbook, every
+    access plane and every rekey address whole, follows any Refoundings,
+    restores its own Join if it was lost, catches up on chat from its cursor,
+    and reconciles the space with the fold.
   - **Rotations:** it follows Refoundings and private-channel rekeys as a
-    member, adopting new keys when its blob is in a rotation and stopping when a
-    rotation removes it. Private channel keys sent by Direct Invite or on a
-    channel's access plane are taken only where the fold stands behind them.
-  - **Judging:** it relays only what Armada shows (no posts from a Timeout, a
-    pause, or a read-only channel's non-writers), and sends from Matrix only
-    what Armada will take, at a restricted channel's writer address when the
-    sender holds its key.
+    member, adopting new keys when its blob is in a rotation, converging on a
+    lower sibling root, and stopping only when a rotation that carries blobs
+    leaves it out. Private channel keys sent by Direct Invite or on a
+    channel's access plane are taken only where the fold stands behind them,
+    and a channel made private is followed before its key arrives.
+  - **Judging:** it relays only what Armada shows: no posts from a Timeout, a
+    pause, a departed writer, or a read-only channel's non-writers, and no
+    reaction from someone without Add Reactions. What doesn't stand yet waits
+    and is judged again as the ledger, Roster or Guestbook moves; what stops
+    standing is redacted. From Matrix it sends only what Armada will take, at a
+    restricted channel's writer address (with a whole or scoped certificate)
+    when the sender holds its key.
   - **Storage:** community keys are kept in Postgres, sealed with AES-256-GCM.
-    Control, guestbook and rekey wraps are stored as received (ciphertext) and
-    re-folded on start. Chat is caught up from a per-relay cursor.
+    Control, guestbook, rekey and access wraps are stored as received
+    (ciphertext) and re-folded on start.
 
 ## Development
 
@@ -276,6 +289,13 @@ bun tools/vectors/gen.ts > crates/concord/tests/vectors/armada.json   # run from
 - **Double puppeting:** Matrix users posting under their own existing Armada
   key, instead of a derived one.
 - **NIP-29 / Buzz:** relay-hosted groups aren't supported, only Concord.
+- **Read-only channel history by delivery** (CORD-03 §5) isn't taken; history
+  a channel's metadata publishes is.
+- **Role mentions** arrive as plain `@Role` text and don't ping on Matrix.
+- **Deleting its own wraps** when a channel is deleted (a SHOULD in CORD-03 §2)
+  isn't done.
+- **A Refounding that leaves the bridge out** revokes it; a later one that
+  takes it back in needs a fresh invite.
 
 ## License
 
