@@ -16,6 +16,25 @@ use crate::roles::perm;
 use crate::stream::StreamKey;
 use crate::{Bytes32, hex32, random32, to_hex};
 
+/// Whether a non-owner base rotation carries a blob for everyone it must
+/// (Armada `rotationCoversOwed`): the owner, and every unbanned Grant holder
+/// the Rotator can't act on with BAN. One that doesn't is neither adopted nor
+/// read as a removal by anyone (CORD-06 §2), or a Moderator could refound the
+/// Community onto a root of their own.
+fn covers_owed(set: &Rotation, folded: &FoldedControl) -> bool {
+    if set.rotator == folded.owner {
+        return true;
+    }
+    let mut owed = vec![folded.owner.clone()];
+    for g in &folded.roster.grants {
+        let member = g.member.to_lowercase();
+        if member != set.rotator && !folded.banned.contains(&member) && !folded.roster.can_act_on_member(&set.rotator, &folded.owner, &member, perm::BAN) {
+            owed.push(member);
+        }
+    }
+    owed.iter().all(|pk| rekey::my_locator(&set.rotator, pk, &set.scope_hex, set.new_epoch).is_some_and(|l| set.find_blob(&l).is_some()))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeldRoot {
     pub epoch: u64,
@@ -526,10 +545,26 @@ impl Membership {
         out
     }
 
+    /// Whether a reader honors a complete base rotation off `(epoch, key)` (Armada
+    /// `honoredRootRotations`): the rotator is the owner or holds BAN, unbanned,
+    /// citing a satisfied Grant, continuing from exactly that key, and, unless
+    /// the owner, carrying a blob for everyone it can't remove (CORD-06 §2).
+    fn honors_base_rotation(&self, set: &Rotation, folded: &FoldedControl, epoch: u64, key: &Bytes32) -> bool {
+        set.scope_hex == rekey::ROOT_SCOPE_HEX
+            && set.new_epoch == epoch + 1
+            && set.prev_epoch == epoch
+            && set.is_complete()
+            && !folded.banned.contains(&set.rotator)
+            && folded.roster.is_authorized(&set.rotator, &folded.owner, perm::BAN)
+            && folded.citation_satisfied(&self.id(), &set.rotator, set.authority.as_ref())
+            && set.continues_from(epoch, key) == Continuity::Ok
+            && covers_owed(set, folded)
+    }
+
     /// Process base rotations at `root_epoch + 1` (CORD-06 §2). `rotations` must
     /// come from the next base-rekey address. Authority is the roster, never key
-    /// possession: the rotator must be the owner or hold BAN, be unbanned, and
-    /// cite a satisfied Grant.
+    /// possession. A rotation carrying no blob, or a blob at our locator that
+    /// won't open, is never a removal.
     pub fn apply_base_rotations(&mut self, rotations: &[Rotation], folded: &FoldedControl, me: &nostr::prelude::Keys) -> RekeyOutcome {
         let me_hex = me.public_key().to_hex();
         let next = self.root_epoch + 1;
@@ -537,14 +572,7 @@ impl Membership {
         let mut adopted: Option<(rekey::BaseBlob, String, u64)> = None;
         let mut excluded = false;
         for set in rotations {
-            if set.scope_hex != rekey::ROOT_SCOPE_HEX
-                || set.new_epoch != next
-                || !set.is_complete()
-                || folded.banned.contains(&set.rotator)
-                || !folded.roster.is_authorized(&set.rotator, &folded.owner, perm::BAN)
-                || !folded.citation_satisfied(&cid, &set.rotator, set.authority.as_ref())
-                || set.continues_from(self.root_epoch, &self.root_key()) != Continuity::Ok
-            {
+            if !self.honors_base_rotation(set, folded, self.root_epoch, &self.root_key()) || !set.has_blobs() {
                 continue;
             }
             let post_join = set.published_ms() >= self.joined_at_ms;
@@ -555,13 +583,10 @@ impl Membership {
                 continue;
             };
             let Ok(rotator) = nostr::prelude::PublicKey::from_hex(&set.rotator) else { continue };
-            match rekey::open_blob(blob, me.secret_key(), &rotator).and_then(|plain| rekey::decode_base_blob(&plain, &cid, next)) {
-                Ok(b) => {
-                    if adopted.as_ref().is_none_or(|(a, _, _)| b.new_root < a.new_root) {
-                        adopted = Some((b, set.rotator.clone(), set.published_ms()));
-                    }
-                }
-                Err(_) => excluded |= could_exclude,
+            if let Ok(b) = rekey::open_blob(blob, me.secret_key(), &rotator).and_then(|plain| rekey::decode_base_blob(&plain, &cid, next))
+                && adopted.as_ref().is_none_or(|(a, _, _)| b.new_root < a.new_root)
+            {
+                adopted = Some((b, set.rotator.clone(), set.published_ms()));
             }
         }
         if let Some((blob, rotator, published_ms)) = adopted {
@@ -589,6 +614,47 @@ impl Membership {
         RekeyOutcome::Nothing
     }
 
+    /// The address the held epoch's own Refoundings arrived at, derived from
+    /// the prior root: `None` when that root isn't held (joined at this epoch).
+    pub fn current_base_rekey_address(&self) -> Option<GroupKey> {
+        let prior = self.held_roots.iter().find(|r| self.root_epoch > 0 && r.epoch == self.root_epoch - 1)?;
+        Some(base_rekey_group_key(&b32(&prior.key), &self.id(), self.root_epoch))
+    }
+
+    /// Converge the held epoch onto a strictly lower sibling root (CORD-06 §3):
+    /// an honored rotation off the same prior root whose blob opens for us,
+    /// adopted with its control pair and Rotator as if taken first. Down-only,
+    /// so a fetch returning only a higher sibling never re-forks a settled
+    /// epoch. `rotations` come from [`Membership::current_base_rekey_address`].
+    pub fn heal_base_sibling(&mut self, rotations: &[Rotation], folded: &FoldedControl, me: &nostr::prelude::Keys) -> bool {
+        let Some(prior) = self.held_roots.iter().find(|r| self.root_epoch > 0 && r.epoch == self.root_epoch - 1).cloned() else { return false };
+        let me_hex = me.public_key().to_hex();
+        let cid = self.id();
+        let mut lowest: Option<(rekey::BaseBlob, String)> = None;
+        for set in rotations {
+            if !self.honors_base_rotation(set, folded, prior.epoch, &b32(&prior.key)) {
+                continue;
+            }
+            let Some(blob) = rekey::my_locator(&set.rotator, &me_hex, &set.scope_hex, set.new_epoch).and_then(|loc| set.find_blob(&loc)) else { continue };
+            let Ok(rotator) = nostr::prelude::PublicKey::from_hex(&set.rotator) else { continue };
+            if let Ok(b) = rekey::open_blob(blob, me.secret_key(), &rotator).and_then(|plain| rekey::decode_base_blob(&plain, &cid, self.root_epoch))
+                && lowest.as_ref().is_none_or(|(l, _)| b.new_root < l.new_root)
+            {
+                lowest = Some((b, set.rotator.clone()));
+            }
+        }
+        let Some((blob, rotator)) = lowest.filter(|(b, _)| b.new_root < self.root_key()) else { return false };
+        self.root = to_hex(&blob.new_root);
+        self.control_pk = blob.control_pk.clone();
+        self.control_root = blob.control_root.map(|c| to_hex(&c));
+        if let Some(r) = self.held_roots.iter_mut().find(|r| r.epoch == self.root_epoch) {
+            r.key = self.root.clone();
+            r.control_pk = blob.control_pk;
+            r.refounder = Some(rotator);
+        }
+        true
+    }
+
     /// Process private Channel rotations (CORD-06 §2), walking each channel's
     /// epochs ascending. Returns `(channel id, adopted epoch or None if cut)`.
     pub fn apply_channel_rotations(&mut self, rotations: &[Rotation], folded: &FoldedControl, me: &nostr::prelude::Keys) -> Vec<(String, Option<u64>)> {
@@ -602,6 +668,7 @@ impl Membership {
                 .filter(|s| {
                     s.scope_hex == ch.id
                         && s.new_epoch > ch.epoch
+                        && s.new_epoch == s.prev_epoch + 1
                         && s.is_complete()
                         && !folded.banned.contains(&s.rotator)
                         && (folded.roster.is_authorized(&s.rotator, &folded.owner, perm::BAN)
@@ -684,4 +751,141 @@ fn private_streams(h: &PrivateChannelKey, id: &Bytes32) -> Vec<ChannelStream> {
             Some(ChannelStream { epoch: p.epoch, key: channel_group_key(&hex32(&p.key)?, id, p.epoch), retired_at: p.retired_at })
         }))
         .collect()
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use crate::control::FoldedControl;
+    use crate::derive::epoch_key_commitment;
+    use crate::kinds::Plane;
+    use crate::rekey::{group_rotations, parse_rekey};
+    use crate::roles::{MemberGrant, Role, RoleScope};
+    use crate::stream::{WrapOptions, open_plane_wrap, seal_and_wrap};
+    use base64::Engine;
+    use nostr::prelude::Keys;
+
+    /// A base rotation by `rotator` off the held epoch, carrying each blob given
+    /// as (recipient, plaintext), through a real wrap at the next base address.
+    fn rotation(m: &Membership, rotator: &Keys, blobs: &[(&Keys, Vec<u8>)], prev: Option<(u64, Bytes32)>) -> Vec<Rotation> {
+        rotation_citing(m, rotator, blobs, prev, None)
+    }
+
+    fn rotation_citing(m: &Membership, rotator: &Keys, blobs: &[(&Keys, Vec<u8>)], prev: Option<(u64, Bytes32)>, vac: Option<&crate::edition::Citation>) -> Vec<Rotation> {
+        let (prev_epoch, prev_root) = prev.unwrap_or((m.root_epoch, m.root_key()));
+        let new_epoch = prev_epoch + 1;
+        let me = rotator.public_key().to_hex();
+        let list: Vec<serde_json::Value> = blobs
+            .iter()
+            .map(|(to, plain)| {
+                let conv = crate::derive::conversation_key(rotator.secret_key(), &to.public_key());
+                let wrapped = crate::nip44::encrypt_str(&conv, &base64::engine::general_purpose::STANDARD.encode(plain)).unwrap();
+                let locator = rekey::my_locator(&me, &to.public_key().to_hex(), rekey::ROOT_SCOPE_HEX, new_epoch).unwrap();
+                serde_json::json!({ "locator": locator, "wrapped": wrapped })
+            })
+            .collect();
+        let tags = vec![
+            vec!["scope".to_string(), rekey::ROOT_SCOPE_HEX.into()],
+            vec!["newepoch".into(), new_epoch.to_string()],
+            vec!["prevepoch".into(), prev_epoch.to_string()],
+            vec!["prevcommit".into(), to_hex(&epoch_key_commitment(prev_epoch, &prev_root))],
+            vec!["chunk".into(), "1".into(), "1".into()],
+        ];
+        let tags = tags.into_iter().chain(vac.map(|c| c.to_tag())).collect();
+        let rumor = crate::rumor::Rumor::new(crate::kinds::REKEY, serde_json::Value::Array(list).to_string(), tags, &me, Some(10_000_000), None);
+        let address: StreamKey = (&base_rekey_group_key(&prev_root, &m.id(), new_epoch)).into();
+        let wrap = seal_and_wrap(&rumor, Plane::Rekey, &address, rotator, WrapOptions::default()).unwrap();
+        group_rotations(vec![parse_rekey(&open_plane_wrap(&wrap, &address, Plane::Rekey).unwrap()).unwrap()])
+    }
+
+    fn blob(m: &Membership, epoch: u64, root: &Bytes32, width: usize) -> Vec<u8> {
+        let mut p = vec![0u8; 32];
+        p.extend_from_slice(&epoch.to_be_bytes());
+        p.extend_from_slice(root);
+        let control_root = random32();
+        p.extend_from_slice(&crate::derive::control_signer_group_key(&control_root, &m.id(), epoch).keys.public_key().to_bytes());
+        p.extend_from_slice(&control_root);
+        p.resize(width, 7);
+        p
+    }
+
+    fn world() -> (Membership, Keys, Keys, FoldedControl) {
+        let owner = Keys::generate();
+        let me = Keys::generate();
+        let mut m = Membership::mint("t", &owner.public_key().to_hex(), vec![], 0);
+        m.joined_at_ms = 0;
+        let f = FoldedControl { owner: owner.public_key().to_hex(), ..Default::default() };
+        (m, owner, me, f)
+    }
+
+    #[test]
+    fn a_blob_that_wont_open_or_no_blob_at_all_is_never_a_removal() {
+        let (mut m, owner, me, f) = world();
+        let other = Keys::generate();
+        // A blob at our locator in a form we can't read.
+        let junk = rotation(&m, &owner, &[(&me, vec![1, 2, 3]), (&other, blob(&m, 1, &random32(), 136))], None);
+        assert_eq!(m.apply_base_rotations(&junk, &f, &me), RekeyOutcome::Nothing);
+        let empty = rotation(&m, &owner, &[], None);
+        assert_eq!(m.apply_base_rotations(&empty, &f, &me), RekeyOutcome::Nothing);
+        // Left out of a rotation that carries blobs: that is a removal.
+        let without = rotation(&m, &owner, &[(&other, blob(&m, 1, &random32(), 136))], None);
+        assert_eq!(m.apply_base_rotations(&without, &f, &me), RekeyOutcome::Excluded(1));
+    }
+
+    #[test]
+    fn a_wider_base_blob_is_read_by_its_prefix() {
+        let (mut m, owner, me, f) = world();
+        let root = random32();
+        let r = rotation(&m, &owner, &[(&me, blob(&m, 1, &root, 168))], None);
+        assert_eq!(m.apply_base_rotations(&r, &f, &me), RekeyOutcome::AdoptedRoot(1));
+        assert_eq!(m.root, to_hex(&root));
+        assert!(m.control_root.is_some(), "the 136-byte prefix still derives");
+        let (mut m2, owner2, me2, f2) = world();
+        let r = rotation(&m2, &owner2, &[(&me2, blob(&m2, 1, &random32(), 120))], None);
+        assert_eq!(m2.apply_base_rotations(&r, &f2, &me2), RekeyOutcome::Nothing, "a width between forms is malformed");
+    }
+
+    #[test]
+    fn a_moderators_rotation_that_skips_the_owner_is_neither_adopted_nor_a_removal() {
+        let (mut m, owner, me, mut f) = world();
+        let moderator = Keys::generate();
+        let role = Role::new(&"aa".repeat(32), "Mod", 2, perm::BAN, RoleScope::Server);
+        f.roster.roles.push(role.clone());
+        f.roster.grants.push(MemberGrant { member: moderator.public_key().to_hex(), role_ids: vec![role.role_id.clone()], control_wrap: None });
+        let eid = crate::derive::grant_locator(&m.id(), &moderator.public_key().to_bytes());
+        f.heads.insert(to_hex(&eid), crate::edition::Head { version: 1, hash: [9; 32] });
+        let vac = crate::edition::Citation { entity_id: eid, version: 1, edition_hash: [9; 32] };
+        let rotation = |m: &Membership, r: &Keys, b: &[(&Keys, Vec<u8>)], p| rotation_citing(m, r, b, p, Some(&vac));
+        let skip = rotation(&m, &moderator, &[(&me, blob(&m, 1, &random32(), 104))], None);
+        assert_eq!(m.apply_base_rotations(&skip, &f, &me), RekeyOutcome::Nothing);
+        let other = Keys::generate();
+        let cut = rotation(&m, &moderator, &[(&other, blob(&m, 1, &random32(), 104))], None);
+        assert_eq!(m.apply_base_rotations(&cut, &f, &me), RekeyOutcome::Nothing, "it can't remove anyone either");
+        let full = rotation(&m, &moderator, &[(&me, blob(&m, 1, &random32(), 104)), (&owner, blob(&m, 1, &random32(), 104))], None);
+        assert_eq!(m.apply_base_rotations(&full, &f, &me), RekeyOutcome::AdoptedRoot(1));
+    }
+
+    #[test]
+    fn the_held_epoch_heals_down_to_a_lower_sibling_only() {
+        let (mut m, owner, me, f) = world();
+        let (prior_epoch, prior_root) = (m.root_epoch, m.root_key());
+        let mut high = [0xffu8; 32];
+        high[31] = 0xfe;
+        let r = rotation(&m, &owner, &[(&me, blob(&m, 1, &high, 104))], None);
+        assert_eq!(m.apply_base_rotations(&r, &f, &me), RekeyOutcome::AdoptedRoot(1));
+        let address = m.current_base_rekey_address().unwrap();
+        assert_eq!(address.pubkey(), base_rekey_group_key(&prior_root, &m.id(), 1).pubkey());
+
+        let other = Keys::generate();
+        let higher = rotation(&m, &other, &[(&me, blob(&m, 1, &[0xff; 32], 104))], Some((prior_epoch, prior_root)));
+        assert!(!m.heal_base_sibling(&higher, &f, &me), "the rotator holds no BAN");
+        let higher = rotation(&m, &owner, &[(&me, blob(&m, 1, &[0xff; 32], 104))], Some((prior_epoch, prior_root)));
+        assert!(!m.heal_base_sibling(&higher, &f, &me), "never up");
+        let low = [1u8; 32];
+        let lower = rotation(&m, &owner, &[(&me, blob(&m, 1, &low, 104))], Some((prior_epoch, prior_root)));
+        assert!(m.heal_base_sibling(&lower, &f, &me));
+        assert_eq!((m.root.clone(), m.root_epoch), (to_hex(&low), 1));
+        assert_eq!(m.held_roots[0].key, to_hex(&low));
+        assert_eq!(m.held_roots[0].control_pk, m.control_pk);
+    }
 }
