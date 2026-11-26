@@ -34,6 +34,8 @@ Either way:
   - Armada admins can scope or revoke the bridge at any time.
 - **Matrix end-to-end encryption.** Every Armada member speaking in an
   encrypted room has their own cross-signed device.
+- **Locked-down communities.** The bridge can give every Matrix user a Role,
+  as a verification bot does on Discord (see [Roles](#roles)).
 
 ## What is bridged
 
@@ -58,6 +60,27 @@ Matrix event, which Armada shows as a "via Matrix" pill.
 Redactions only cross to Armada when someone redacts their own message. A
 Matrix moderator has no authority over Armada history, so redacting someone
 else's message only hides it on Matrix.
+
+## Roles
+
+A community that requires approval to post, or opens channels only to a
+Role, lets Matrix users in the way it lets anyone in: a Role. The bridge
+grants it when a Matrix user first speaks, so you can give a "Matrix" (or
+"Bridged") Role the channels you want bridged.
+
+- **Which Role.** The one set with `/bridge role <name>`; otherwise a Role
+  named "Matrix", otherwise one named "Bridged". `/bridge role off` gives
+  none, `/bridge role auto` goes back to the names, and `/bridge role` says
+  what's set and whether the bridge can grant it.
+- **What the bridge needs.** A Role with **Manage roles**, ranked above the
+  Role it hands out. Armada's readers judge the bridge's Grants like anyone's,
+  so it can't grant more than that.
+- **Only plain Roles.** A Role with moderation or management permissions is
+  never granted, and setting a Role takes Manage roles above it yourself.
+- **Writer keys.** In a community that requires approval to post, a newly
+  approved user's writer key comes from a moderator's Armada app, as it does
+  for everyone. Until it arrives, their messages stay on Matrix and the room
+  is told why.
 
 ## Consent and privacy
 
@@ -101,6 +124,7 @@ Post these in any channel of a bridged community.
 | `/bridge approve <code>` | Manage channels | Start bridging (the code is shown on Matrix) |
 | `/bridge status` | Anyone | Show what is bridged |
 | `/bridge include` | Manage channels | Bridge this channel (required for private channels) |
+| `/bridge role [<name> \| off \| auto]` | Manage roles | Choose the Role Matrix users are given (see [Roles](#roles)) |
 | `/bridge exclude` | Manage channels | Stop bridging this channel |
 | `/bridge revoke` | Manage channels | Stop bridging the community |
 
@@ -199,10 +223,12 @@ invite link. `deploy/` has a systemd unit and a Dockerfile.
 The workspace has three crates.
 
 - **`crates/concord`** is a sans-IO implementation of Concord: key derivation,
-  stream wraps, the Control Plane fold (the owner-rooted roster, channels,
-  banlist, pins, signals), invites, Direct Invites, rekeys and Refoundings, the
-  guestbook, chat rumors and attachments.
-  - It is a port of Armada's `src/concord/lib`.
+  stream wraps, the Control Plane fold (both Rosters, Roles v2 with channel
+  overwrites and Categories, Writers ledgers, banlist, pins, signals), the
+  per-post judge, invites, Direct Invites, access deliveries, rekeys and
+  Refoundings, the guestbook, chat rumors and attachments.
+  - It is a port of Armada's `src/concord/lib`, shared with
+    armada-discord-bridge, and checked against Vector's fixtures too.
   - It is tested against vectors produced by Armada's own TypeScript
     (`tools/vectors/gen.ts`), so it is byte-compatible with the app.
 - **`crates/relay-pool`** is a Nostr relay pool.
@@ -215,8 +241,12 @@ The workspace has three crates.
     plane it holds keys for, and reconciles the space with the fold.
   - **Rotations:** it follows Refoundings and private-channel rekeys as a
     member, adopting new keys when its blob is in a rotation and stopping when a
-    rotation removes it. When the bridge is invited to private channels by
-    Direct Invite, it adopts their keys.
+    rotation removes it. Private channel keys sent by Direct Invite or on a
+    channel's access plane are taken only where the fold stands behind them.
+  - **Judging:** it relays only what Armada shows (no posts from a Timeout, a
+    pause, or a read-only channel's non-writers), and sends from Matrix only
+    what Armada will take, at a restricted channel's writer address when the
+    sender holds its key.
   - **Storage:** community keys are kept in Postgres, sealed with AES-256-GCM.
     Control, guestbook and rekey wraps are stored as received (ciphertext) and
     re-folded on start. Chat is caught up from a per-relay cursor.
