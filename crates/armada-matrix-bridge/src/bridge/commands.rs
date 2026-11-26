@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use concord::invite::{parse_bundle_event, parse_invite_link};
+use concord::invite::{parse_invite_link, resolve_bundle};
 use concord::kinds;
 use concord::rumor::Rumor;
 use concord::stream::Opened;
@@ -213,10 +213,9 @@ async fn bridge(b: Arc<Bridge>, room: &str, sender: &str, link: &str) -> Result<
     let signer = PublicKey::from_hex(&link.link_signer)?;
     let mut relays: Vec<String> = link.bootstrap_relays.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
     relays.extend(b.relays());
-    let filter = Filter::new().kind(Kind::Custom(kinds::INVITE_BUNDLE)).author(signer).identifier("");
+    let filter = Filter::new().kind(Kind::Custom(kinds::INVITE_BUNDLE)).author(signer);
     let events = b.pool.query(&relays, vec![filter], Duration::from_secs(8)).await;
-    let event = events.into_iter().max_by_key(|e| e.created_at).ok_or_else(|| anyhow::anyhow!("the invite's bundle wasn't found on its relays"))?;
-    let bundle = parse_bundle_event(&event, &link, now_ms())?;
+    let bundle = resolve_bundle(&events, &link, now_ms())?;
 
     if let Some(row) = b.db.community(&bundle.community_id).await? {
         let cid = row.community_id.clone();

@@ -349,6 +349,10 @@ impl Bridge {
             return;
         };
         let cid = invite.bundle.community_id.clone();
+        if invite.is_expired(now_ms()) {
+            tracing::debug!(community = %cid, "ignoring an expired Direct Invite");
+            return;
+        }
         match self.db.mark_direct_invite(&event.id.to_hex(), Some(&cid), Some(&invite.inviter)).await {
             Ok(true) => {}
             _ => return,
@@ -366,10 +370,24 @@ impl Bridge {
             let _ = handle.tx.send(Msg::DirectInvite(Box::new(invite)));
             return;
         }
-        match community::join_invited(self.clone(), &invite).await {
-            Ok(()) => tracing::info!(community = %cid, inviter = %invite.inviter, name = %invite.bundle.name, "joined a community on a Direct Invite"),
-            Err(e) => tracing::warn!(community = %cid, error = %format!("{e:#}"), "could not join a community on a Direct Invite"),
+        // The root's anchor is read from the relays; an unanswered read defers
+        // the join rather than refusing it, so it is tried again.
+        for attempt in 0..3 {
+            match community::join_invited(self.clone(), &invite).await {
+                Ok(()) => {
+                    tracing::info!(community = %cid, inviter = %invite.inviter, name = %invite.bundle.name, "joined a community on a Direct Invite");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(community = %cid, attempt, error = %format!("{e:#}"), "could not join a community on a Direct Invite");
+                    if !e.is::<community::JoinDeferred>() {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
         }
+        let _ = self.db.unmark_direct_invite(&event.id.to_hex()).await;
     }
 
     pub async fn run_matrix(self: Arc<Self>, mut rx: mpsc::Receiver<Transaction>) {

@@ -1116,11 +1116,72 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     tokio::spawn(c.run(rx));
 }
 
+/// The community's Control Plane couldn't be read to authenticate its root:
+/// the join waits and is tried again, never waved through (CORD-05 §1).
+#[derive(Debug, thiserror::Error)]
+#[error("the community's relays didn't answer; try again shortly")]
+pub struct JoinDeferred;
+
+/// A membership vetted before it is persisted (CORD-05 §1, §6): its root
+/// authenticated by the owner's anchor under the delivered keys, the
+/// Community neither banning the bridge nor dissolved, and the bundle's
+/// private Channel keys judged against the fold as a catch-up vend is, from
+/// `sender` (the Direct Invite's inviter, or the link's creator). The wraps
+/// read come back so the fold needn't read them twice.
+async fn vet_join(b: &Bridge, bundle: &concord::invite::InviteBundle, sender: Option<&str>) -> Result<(Membership, Vec<Event>)> {
+    let mut bare = bundle.clone();
+    bare.channels.clear();
+    let mut m = Membership::from_bundle(&bare, now_ms());
+    let mut relays: Vec<String> = m.relays.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
+    if relays.is_empty() {
+        relays = b.relays();
+    }
+    let control = m.control_streams();
+    b.pool.register_auth_keys(&relays, control.iter().filter_map(|s| s.sk.clone().map(Keys::new)).collect());
+    let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(control.iter().map(|s| s.pk).collect::<Vec<_>>());
+    let wraps = super::query_all(&b.pool, &relays, filter).await;
+    let editions: Vec<Edition> = wraps
+        .iter()
+        .filter_map(|w| {
+            let stream = control.iter().find(|s| s.pk == w.pubkey)?;
+            parse_edition(open_plane_wrap(w, stream, Plane::Control).ok()?).ok()
+        })
+        .collect();
+    match concord::community::authenticate_root(&m, &editions) {
+        concord::community::RootVerdict::Anchored => {}
+        concord::community::RootVerdict::Unread => return Err(JoinDeferred.into()),
+        concord::community::RootVerdict::Forged => anyhow::bail!("this invite's keys don't open the community's own plane, so it was forged or is stale"),
+    }
+    let id = m.id();
+    let folded = fold_control(&editions, &id, &m.owner, None, None);
+    if folded.banned.contains(&b.bot_hex()) {
+        anyhow::bail!("this community has banned the bridge");
+    }
+    let dissolved: StreamKey = concord::derive::dissolved_group_key(&id).into();
+    let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).author(dissolved.pk);
+    if b.pool.query(&relays, vec![filter], Duration::from_secs(8)).await.iter().any(|w| {
+        open_plane_wrap(w, &dissolved, Plane::Control).is_ok_and(|o| concord::control::is_dissolved_opened(&o, &m.owner, &id))
+    }) {
+        anyhow::bail!("this community was dissolved by its owner");
+    }
+    let me = b.bot_hex();
+    let mut channels = bundle.clone();
+    channels.channels.retain(|ch| match sender {
+        Some(sender) => judge_vend(&folded, &me, sender, ch, None) == VendVerdict::Adopt,
+        None => false,
+    });
+    m.adopt_catch_up(&channels);
+    Ok((m, wraps))
+}
+
 /// Join a community from an invite bundle and wait for Armada-side approval.
 pub async fn join(b: Arc<Bridge>, bundle: &concord::invite::InviteBundle, requested_by: &str, management_room: &str) -> Result<String> {
-    let m = Membership::from_bundle(bundle, now_ms());
+    let (m, wraps) = vet_join(&b, bundle, bundle.creator_npub.as_deref()).await?;
     let code = hex::encode(rand::random::<[u8; 4]>());
     b.db.insert_community(&m, "space", Some(&code), requested_by, Some(management_room)).await?;
+    for w in &wraps {
+        let _ = b.db.store_wrap(&m.community_id, "control", w).await;
+    }
     let row = b.db.community(&m.community_id).await?.context("community vanished")?;
     let c = new_community(b.clone(), &row, m);
     let attribution = bundle.creator_npub.as_deref().map(|creator| (creator, bundle.label.as_deref().unwrap_or("")));
@@ -1132,8 +1193,12 @@ pub async fn join(b: Arc<Bridge>, bundle: &concord::invite::InviteBundle, reques
 /// Join a community the bot was invited to on Armada, in linked mode: nothing
 /// is bridged until a Matrix room is linked to one of its channels.
 pub async fn join_invited(b: Arc<Bridge>, invite: &DirectInvite) -> Result<()> {
-    let m = Membership::from_bundle(&invite.bundle, now_ms());
+    anyhow::ensure!(!invite.is_expired(now_ms()), "the invite has expired");
+    let (m, wraps) = vet_join(&b, &invite.bundle, Some(&invite.inviter)).await?;
     b.db.insert_community(&m, "linked", None, &invite.inviter, None).await?;
+    for w in &wraps {
+        let _ = b.db.store_wrap(&m.community_id, "control", w).await;
+    }
     let row = b.db.community(&m.community_id).await?.context("community vanished")?;
     let c = new_community(b.clone(), &row, m);
     c.publish_bot_join(None).await.context("publishing the bridge's Join")?;

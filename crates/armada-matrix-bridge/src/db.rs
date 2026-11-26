@@ -466,6 +466,12 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Forget a Direct Invite seen, so a later start takes it again.
+    pub async fn unmark_direct_invite(&self, wrap_id: &str) -> Result<()> {
+        self.exec("DELETE FROM direct_invites WHERE wrap_id = $1", &[&wrap_id]).await?;
+        Ok(())
+    }
+
     /// Who invited the bot to a room, and whether it is a DM.
     pub async fn management_room(&self, room: &str) -> Result<Option<(String, bool)>> {
         Ok(self.one("SELECT mxid, direct FROM management_rooms WHERE room_id = $1", &[&room]).await?.map(|r| (r.get(0), r.get(1))))
