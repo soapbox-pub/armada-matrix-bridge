@@ -96,9 +96,11 @@ onto a Matrix homeserver, so:
   holding **Manage channels** (or the owner) posts `/bridge approve <code>` in
   one of its channels. Requests nobody approves within 7 days are dropped, and
   each Matrix user may have 3 waiting at once.
-- **Private channels are opt-in.** Public channels are bridged after approval.
-  A private channel is bridged only when an Armada admin runs `/bridge include`
-  inside it. Its room topic warns that everyone in the room can read it.
+- **Private channels are opt-in.** Channels everyone on Armada can see are
+  bridged after approval. A private channel, or one only some Roles can see,
+  is bridged only when an Armada admin runs `/bridge include` inside it. Its
+  room topic warns that everyone in the room can read it. Voice channels get
+  no room.
 - **Armada stays in control.**
   - `/bridge exclude` stops a channel and `/bridge revoke` stops everything.
   - Kicking the bridge's npub, banning it, removing it in a key rotation, or

@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use concord::community::ChannelView;
+use concord::control::FoldedControl;
+use concord::roles::perm;
 use serde_json::{Value, json};
 
 use super::community::Community;
@@ -77,20 +79,59 @@ async fn ensure_space(c: &mut Community) -> Result<String> {
     Ok(space)
 }
 
-fn child_order(ch: &ChannelView, index: usize) -> String {
-    // Spaces order children by `order` lexicographically.
-    format!("{:06}", ch.position.map(|p| p.max(0.0) as usize).unwrap_or(10_000 + index))
+/// The channels a space holds, in Armada's sidebar order. Voice channels
+/// carry no chat, so they get no room. On the ranked Roster a channel's place
+/// is its rank key under its Category's (CORD-03 §2, §4): uncategorized
+/// first, then each Category by its rank, unkeyed after keyed, id breaking
+/// ties. The legacy Roster keeps its `position`.
+pub fn space_channels(f: &FoldedControl, channels: &[ChannelView]) -> Vec<ChannelView> {
+    let mut out: Vec<ChannelView> = channels.iter().filter(|c| c.view.as_deref() != Some("voice")).cloned().collect();
+    if f.ranked {
+        let live = |id: &Option<String>| id.as_ref().and_then(|id| f.categories.get(id)).filter(|c| !c.deleted);
+        out.sort_by(|a, b| {
+            let key = |c: &ChannelView| {
+                let cat = live(&c.category_id);
+                (cat.is_some(), cat.map(|k| k.position.is_none()), cat.and_then(|k| k.position.clone()), cat.map(|k| k.id_hex.clone()), c.rank.is_none(), c.rank.clone(), c.id_hex.clone())
+            };
+            key(a).cmp(&key(b))
+        });
+    } else {
+        out.sort_by(|a, b| a.position.unwrap_or(f64::MAX).total_cmp(&b.position.unwrap_or(f64::MAX)));
+    }
+    out
+}
+
+/// Whether a member holding no Role may read a channel. A channel can be
+/// public (keyed from the root) yet closed to `@everyone` by an overwrite on
+/// the ranked Roster, open only to a Role: bridging it into a space anyone
+/// may join would show it to people Armada doesn't.
+pub fn open_to_everyone(f: &FoldedControl, ch: &ChannelView) -> bool {
+    if ch.private {
+        return false;
+    }
+    if !f.ranked {
+        return true;
+    }
+    let nobody = "0000000000000000000000000000000000000000000000000000000000000000";
+    f.roster.channel_permissions(&f.owner, nobody, &ch.id_hex, false) & perm::VIEW_CHANNEL != 0
+}
+
+/// Spaces order children by `order` lexicographically.
+fn child_order(index: usize) -> String {
+    format!("{index:06}")
 }
 
 fn room_topic(c: &Community, ch: &ChannelView) -> String {
     let mut topic = format!("#{} in {} on Armada, bridged.", ch.name, c.name());
     if ch.private {
         topic.push_str(" This is a private channel; its messages are visible to everyone in this room.");
+    } else if !open_to_everyone(&c.folded, ch) {
+        topic.push_str(" On Armada only some roles can see this channel; its messages are visible to everyone in this room.");
     }
     topic
 }
 
-async fn create_portal(c: &mut Community, space: &str, ch: &ChannelView, index: usize) -> Result<PortalRow> {
+async fn create_portal(c: &mut Community, space: &str, ch: &ChannelView, order: &str) -> Result<PortalRow> {
     let server = c.b.config.homeserver.server_name.clone();
     let encrypted = c.b.config.encryption.enabled && c.b.config.encryption.default;
     let mut initial_state = vec![
@@ -118,7 +159,7 @@ async fn create_portal(c: &mut Community, space: &str, ch: &ChannelView, index: 
             }),
         )
         .await?;
-    c.b.mx.set_state(As::BOT, space, "m.space.child", &room, &json!({ "via": [c.b.config.homeserver.server_name], "order": child_order(ch, index) })).await?;
+    c.b.mx.set_state(As::BOT, space, "m.space.child", &room, &json!({ "via": [c.b.config.homeserver.server_name], "order": order })).await?;
     c.b.db.insert_portal(&c.id, &ch.id_hex, &room, encrypted, &ch.name).await?;
     if encrypted {
         c.b.mark_encrypted(&room).await;
@@ -146,24 +187,35 @@ pub async fn reconcile(c: &mut Community) -> Result<()> {
         }
     }
 
-    let channels = c.channels.clone();
+    let channels = space_channels(&c.folded, &c.channels);
     let mut created = vec![];
     for (index, ch) in channels.iter().enumerate() {
         let enabled = c.channel_enabled(ch);
+        let order = child_order(index);
         match c.portals.get(&ch.id_hex).cloned() {
             None if enabled => {
-                let portal = create_portal(c, &space, ch, index).await.with_context(|| format!("creating a room for #{}", ch.name))?;
+                let portal = create_portal(c, &space, ch, &order).await.with_context(|| format!("creating a room for #{}", ch.name))?;
+                c.seen.put(format!("order:{}:{order}", portal.room_id), ());
                 c.portals.insert(ch.id_hex.clone(), portal);
                 created.push(ch.id_hex.clone());
             }
             None => {}
             Some(p) => {
+                // Channels reordered or moved between Categories on Armada.
+                if p.enabled && c.seen.put(format!("order:{}:{order}", p.room_id), ()).is_none() {
+                    let child = json!({ "via": [c.b.config.homeserver.server_name], "order": order });
+                    c.b.mx.set_state(As::BOT, &space, "m.space.child", &p.room_id, &child).await?;
+                }
                 if p.name != ch.name {
                     c.b.mx.set_state(As::BOT, &p.room_id, "m.room.name", "", &json!({ "name": ch.name })).await?;
                     c.b.mx.set_state(As::BOT, &p.room_id, "m.room.topic", "", &json!({ "topic": room_topic(c, ch) })).await?;
                 }
                 if p.enabled != enabled {
-                    let note = if enabled { "An Armada admin included this channel; messages are bridged again." } else { "An Armada admin excluded this channel; messages are no longer bridged." };
+                    let note = match (enabled, c.settings.contains_key(&ch.id_hex)) {
+                        (true, _) => "An Armada admin included this channel; messages are bridged again.",
+                        (false, true) => "An Armada admin excluded this channel; messages are no longer bridged.",
+                        (false, false) => "Only some roles can see this channel on Armada now, so it's no longer bridged. An Armada admin can run `/bridge include` in it to bridge it anyway.",
+                    };
                     c.b.notice(&p.room_id, note).await;
                 }
                 if p.name != ch.name || p.enabled != enabled {
@@ -182,6 +234,8 @@ pub async fn reconcile(c: &mut Community) -> Result<()> {
     for p in gone {
         let why = if c.folded.channels.get(&p.channel_id).is_some_and(|f| f.deleted) {
             "This channel was deleted on Armada."
+        } else if c.channel(&p.channel_id).is_some_and(|ch| ch.view.as_deref() == Some("voice")) {
+            "This is now a voice channel on Armada, which isn't bridged."
         } else {
             "The bridge can no longer read this channel on Armada."
         };
@@ -266,4 +320,63 @@ pub async fn unlink(c: &mut Community, channel_id: &str, why: &str) -> Result<()
     c.b.db.delete_portal(&p.room_id).await?;
     c.b.unregister_room(&p.room_id).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concord::control::FoldedCategory;
+    use concord::roles::{Overwrite, OverwriteTarget};
+
+    fn ch(id: &str, rank: Option<&str>, category: Option<&str>, view: Option<&str>) -> ChannelView {
+        ChannelView {
+            id_hex: id.repeat(32),
+            name: id.into(),
+            private: false,
+            forum: false,
+            category: None,
+            category_id: category.map(|c| c.repeat(32)),
+            position: None,
+            rank: rank.map(str::to_owned),
+            view: view.map(str::to_owned),
+            streams: vec![],
+            writers: vec![],
+            public_until: None,
+        }
+    }
+
+    fn ranked() -> FoldedControl {
+        let mut f = FoldedControl { owner: "aa".repeat(32), ranked: true, ..Default::default() };
+        f.roster.everyone = Some(perm::EVERYONE_DEFAULT);
+        for (id, rank) in [("c1", "b"), ("c2", "a")] {
+            f.categories.insert(id.repeat(32), FoldedCategory { id_hex: id.repeat(32), name: id.into(), position: Some(rank.into()), deleted: false });
+        }
+        f
+    }
+
+    #[test]
+    fn a_ranked_space_follows_armadas_sidebar_and_leaves_out_voice() {
+        let f = ranked();
+        let channels = [
+            ch("11", Some("b"), Some("c1"), None),
+            ch("22", Some("a"), Some("c1"), None),
+            ch("33", Some("z"), None, None),
+            ch("44", Some("a"), Some("c2"), None),
+            ch("55", Some("c"), None, Some("voice")),
+            ch("66", None, None, None),
+            ch("77", Some("a"), None, None),
+        ];
+        let order: Vec<String> = space_channels(&f, &channels).into_iter().map(|c| c.name).collect();
+        assert_eq!(order, ["77", "33", "66", "44", "22", "11"]);
+    }
+
+    #[test]
+    fn a_channel_closed_to_everyone_isnt_open_to_the_space() {
+        let mut f = ranked();
+        let open = ch("11", Some("a"), None, None);
+        assert!(open_to_everyone(&f, &open));
+        f.roster.overwrites.push(Overwrite { scope: open.id_hex.clone(), target: OverwriteTarget::Everyone, allow: 0, deny: perm::VIEW_CHANNEL });
+        assert!(!open_to_everyone(&f, &open), "only some Roles see it on Armada");
+        assert!(!open_to_everyone(&ranked(), &ChannelView { private: true, ..open }));
+    }
 }

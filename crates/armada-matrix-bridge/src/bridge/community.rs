@@ -198,10 +198,11 @@ impl Community {
         self.folded.metadata.as_ref().and_then(|m| m.message_expiration)
     }
 
-    /// Whether a channel's messages cross to Matrix: public channels unless an
-    /// Armada admin excluded them; private ones only when one included them.
+    /// Whether a channel's messages cross to Matrix: channels everyone on
+    /// Armada can see unless an Armada admin excluded them; private ones, and
+    /// ones only some Roles can see, only when one included them.
     pub fn channel_enabled(&self, channel: &ChannelView) -> bool {
-        self.settings.get(&channel.id_hex).copied().unwrap_or(!channel.private)
+        self.settings.get(&channel.id_hex).copied().unwrap_or_else(|| super::portals::open_to_everyone(&self.folded, channel))
     }
 
     pub fn portal_for_room(&self, room: &str) -> Option<&PortalRow> {
