@@ -51,6 +51,33 @@ pub struct Bridge {
     encrypted_rooms: RwLock<HashSet<String>>,
 }
 
+/// Every event a filter matches, paged backwards by `until`: relays answer a
+/// bare filter with their newest few hundred events and an EOSE that doesn't
+/// say they stopped short. Steps past a second holding more than a page.
+pub async fn query_all(pool: &Pool, relays: &[String], filter: Filter) -> Vec<Event> {
+    /// A backstop against a relay that ignores `until`.
+    const MAX_PAGES: usize = 200;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut until: Option<nostr::prelude::Timestamp> = None;
+    for _ in 0..MAX_PAGES {
+        let page_filter = match until {
+            Some(t) => filter.clone().until(t),
+            None => filter.clone(),
+        };
+        let page = pool.query(relays, vec![page_filter], Duration::from_secs(10)).await;
+        let Some(oldest) = page.iter().map(|e| e.created_at).min() else { break };
+        let before = out.len();
+        out.extend(page.into_iter().filter(|e| seen.insert(e.id)));
+        let next = if out.len() > before { oldest } else { nostr::prelude::Timestamp::from(oldest.as_secs().saturating_sub(1)) };
+        if until == Some(next) || oldest.as_secs() == 0 {
+            break;
+        }
+        until = Some(next);
+    }
+    out
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }

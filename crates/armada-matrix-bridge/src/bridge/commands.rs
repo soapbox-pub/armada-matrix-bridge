@@ -10,7 +10,6 @@ use std::time::Duration;
 use anyhow::Result;
 use concord::invite::{parse_bundle_event, parse_invite_link};
 use concord::kinds;
-use concord::roles::perm;
 use concord::rumor::Rumor;
 use concord::stream::Opened;
 use nostr::nips::nip19::ToBech32;
@@ -376,7 +375,7 @@ pub async fn armada(c: &mut Community, opened: &Opened, channel_id: &str) -> Res
     let arg = words.next().unwrap_or("");
     let author = opened.author().to_owned();
     let f = &c.folded;
-    let authorized = f.roster.is_authorized(&author, &f.owner, perm::MANAGE_CHANNELS);
+    let authorized = f.manages_channels(&author);
     let reply: String = match action.as_str() {
         "status" => c.status_text(),
         _ if !authorized => "Only members who can manage channels can change the Matrix bridge.".into(),

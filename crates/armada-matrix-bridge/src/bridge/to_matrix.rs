@@ -8,29 +8,54 @@ use concord::chat;
 use concord::kinds::{self, Plane};
 use concord::media::Imeta;
 use concord::roles::perm;
-use concord::stream::{Opened, check_channel_binding, open_plane_wrap};
+use concord::community::ChannelView;
+use concord::judge::Verdict;
+use concord::stream::{Opened, StreamKey, check_channel_binding, check_writer_binding, open_plane_wrap};
 use nostr::prelude::{Event, Filter, Kind, PublicKey};
 use serde_json::{Value, json};
 
-use super::community::{Community, StreamRoute};
+use super::community::Community;
 use super::format::{self, Pill};
 use super::{ghosts, now_ms};
 use crate::db::{MessageRow, PortalRow};
 use crate::matrix::As;
 
 /// Open a chat wrap and apply every reader-side rule (binding, retirement
-/// cutoff, expiry, banlist). `None` means drop it.
-fn open_chat(c: &Community, route: &StreamRoute, event: &Event) -> Option<Opened> {
-    let opened = open_plane_wrap(event, &route.key, Plane::Chat).ok()?;
-    check_channel_binding(&opened.rumor, &route.channel_id, route.epoch).ok()?;
-    // A retired epoch's rotation time is a hard cutoff for writes under it.
-    if route.retired_at.is_some_and(|r| opened.rumor.created_at > r) {
-        return None;
-    }
+/// cutoff, expiry, banlist). `None` means drop it. Judging is separate.
+fn open_chat(c: &Community, channel: &ChannelView, event: &Event) -> Option<Opened> {
+    let opened = if let Some(stream) = channel.streams.iter().find(|s| s.key.pubkey() == event.pubkey) {
+        finish_chat(event, &(&stream.key).into(), channel, stream.epoch, stream.retired_at, None)?
+    } else {
+        // A writer address signs its wraps with the writer key but encrypts
+        // under the Channel's READ key (CORD-03 §1), so it is tried under every one.
+        let writer = channel.writers.iter().find(|w| w.pk == event.pubkey)?;
+        channel.streams.iter().find_map(|stream| {
+            let key = StreamKey { pk: writer.pk, conv_key: stream.key.conv_key, sk: None, restricted: false };
+            finish_chat(event, &key, channel, stream.epoch, stream.retired_at, Some(writer.epoch))
+        })?
+    };
     if chat::is_expired(&opened.rumor, now_ms() / 1000) || c.folded.banned.contains(opened.author()) {
         return None;
     }
     Some(opened)
+}
+
+fn finish_chat(event: &Event, key: &StreamKey, channel: &ChannelView, epoch: u64, retired_at: Option<u64>, writer_epoch: Option<u64>) -> Option<Opened> {
+    let opened = open_plane_wrap(event, key, Plane::Chat).ok()?;
+    check_channel_binding(&opened.rumor, &channel.id_hex, epoch).ok()?;
+    check_writer_binding(&opened.rumor, writer_epoch).ok()?;
+    // A retired epoch's rotation time is a hard cutoff for writes under it.
+    if retired_at.is_some_and(|r| opened.rumor.created_at > r) {
+        return None;
+    }
+    Some(opened)
+}
+
+/// Whether Armada's readers show this: the bridge relays only what stands, or
+/// it becomes the way around a Timeout, a pause or a read-only Channel.
+/// Reactions and deletions are only ever held, never collapsed.
+fn shown(c: &Community, channel_id: &str, opened: &Opened) -> bool {
+    matches!((opened.rumor.kind, c.judge(channel_id, opened)), (_, Verdict::Stands) | (kinds::REACTION | kinds::DELETE, Verdict::Collapsed))
 }
 
 pub async fn handle(c: &mut Community, event: Event) -> Result<()> {
@@ -42,24 +67,25 @@ pub async fn handle(c: &mut Community, event: Event) -> Result<()> {
 const COMMAND_MAX_AGE_SECS: u64 = 600;
 
 async fn handle_inner(c: &mut Community, event: Event, backfill: bool) -> Result<()> {
-    let Some(route) = c.routes.get(&event.pubkey.to_hex()).cloned() else { return Ok(()) };
+    let Some(channel_id) = c.routes.get(&event.pubkey.to_hex()).cloned() else { return Ok(()) };
+    let Some(channel) = c.channel(&channel_id).cloned() else { return Ok(()) };
     if c.seen.put(event.id.to_hex(), ()).is_some() {
         return Ok(());
     }
-    let Some(opened) = open_chat(c, &route, &event) else { return Ok(()) };
-    if opened.author() == c.b.bot_hex() {
+    let Some(opened) = open_chat(c, &channel, &event) else { return Ok(()) };
+    if opened.author() == c.b.bot_hex() || !shown(c, &channel_id, &opened) {
         return Ok(());
     }
     if super::commands::is_armada_command(&opened.rumor) {
         if backfill || opened.rumor.created_at + COMMAND_MAX_AGE_SECS < now_ms() / 1000 {
             return Ok(());
         }
-        return super::commands::armada(c, &opened, &route.channel_id).await;
+        return super::commands::armada(c, &opened, &channel_id).await;
     }
     if c.status != super::community::Status::Active {
         return Ok(());
     }
-    let Some(portal) = c.portals.get(&route.channel_id).filter(|p| p.enabled).cloned() else { return Ok(()) };
+    let Some(portal) = c.portals.get(&channel_id).filter(|p| p.enabled).cloned() else { return Ok(()) };
     // Our own puppets' messages started on Matrix.
     if c.b.db.puppet_mxid(opened.author()).await?.is_some() {
         return Ok(());
@@ -82,12 +108,13 @@ pub async fn live(c: &mut Community, event: Event) -> Result<()> {
     if c.status != super::community::Status::Active {
         return Ok(());
     }
-    let Some(route) = c.routes.get(&event.pubkey.to_hex()).cloned() else { return Ok(()) };
-    let Some(opened) = open_chat(c, &route, &event) else { return Ok(()) };
-    if opened.rumor.kind != kinds::TYPING || opened.author() == c.b.bot_hex() {
+    let Some(channel_id) = c.routes.get(&event.pubkey.to_hex()).cloned() else { return Ok(()) };
+    let Some(channel) = c.channel(&channel_id) else { return Ok(()) };
+    let Some(opened) = open_chat(c, channel, &event) else { return Ok(()) };
+    if opened.rumor.kind != kinds::TYPING || opened.author() == c.b.bot_hex() || !shown(c, &channel_id, &opened) {
         return Ok(());
     }
-    let Some(portal) = c.portals.get(&route.channel_id).filter(|p| p.enabled) else { return Ok(()) };
+    let Some(portal) = c.portals.get(&channel_id).filter(|p| p.enabled) else { return Ok(()) };
     let Ok(pk) = PublicKey::from_hex(opened.author()) else { return Ok(()) };
     let mxid = c.b.ghost_mxid(&pk);
     // Typing alone never pulls a ghost into a room.
@@ -339,9 +366,9 @@ async fn delete(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Resul
         let Some(first) = rows.first() else { continue };
         let f = &c.folded;
         let by_author = first.author == deleter;
-        if !by_author
-            && !(f.roster.can_act_on_member(deleter, &f.owner, &first.author, perm::MANAGE_MESSAGES) && f.citation_satisfied(&c.id_bytes, deleter, citation.as_ref()))
-        {
+        // Manage Messages in the Channel (its overwrites on the ranked Roster)
+        // and a strict outrank of the author (CORD-03 §3).
+        if !by_author && !(f.may_hide_in(deleter, &first.author, &portal.channel_id) && f.citation_satisfied(&c.id_bytes, deleter, citation.as_ref())) {
             continue;
         }
         let actor = redactor(c, first);
@@ -402,8 +429,8 @@ pub async fn backfill(c: &mut Community, channel_id: &str) -> Result<()> {
     if limit == 0 {
         return Ok(());
     }
-    let Some(ch) = c.channel(channel_id) else { return Ok(()) };
-    let authors: Vec<PublicKey> = ch.streams.iter().map(|s| s.key.pubkey()).collect();
+    let Some(ch) = c.channel(channel_id).cloned() else { return Ok(()) };
+    let authors: Vec<PublicKey> = super::community::chat_addresses(&ch);
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(authors).limit(limit * 3);
     let mut events = c.b.pool.query(&c.relays(), vec![filter], Duration::from_secs(10)).await;
     events.sort_by_key(|e| e.created_at);
@@ -411,8 +438,7 @@ pub async fn backfill(c: &mut Community, channel_id: &str) -> Result<()> {
     let mut visible = 0usize;
     let mut keep_from = 0;
     for (i, e) in events.iter().enumerate().rev() {
-        let Some(route) = c.routes.get(&e.pubkey.to_hex()) else { continue };
-        if let Some(o) = open_chat(c, route, e)
+        if let Some(o) = open_chat(c, &ch, e)
             && chat::is_visible_kind(o.rumor.kind)
         {
             visible += 1;

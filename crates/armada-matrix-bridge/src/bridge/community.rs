@@ -10,12 +10,15 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use concord::community::{ChannelView, Membership, RekeyOutcome};
 use concord::control::{FoldedControl, fold_control};
-use concord::direct_invite::DirectInvite;
+use concord::direct_invite::{DirectInvite, VendVerdict, judge_vend};
 use concord::edition::{Edition, parse_edition};
 use concord::kinds::{self, Plane};
 use concord::rumor::Rumor;
 use concord::stream::{Opened, StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
 use concord::Bytes32;
+use concord::guestbook::{FoldedTimeout, fold_timeouts};
+use concord::judge::{Post, Verdict, judge_post};
+use concord::roles::perm;
 use nostr::prelude::{Event, Filter, Keys, Kind, PublicKey, Timestamp};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -41,6 +44,17 @@ pub fn sub_id(cid: &str, plane: PlaneSub) -> String {
 }
 
 pub const SUB_PREFIX: usize = 32;
+
+/// Timeouts run at most 28 days, so older Guestbook entries can't hold one.
+const TIMEOUT_LOOKBACK_SECS: u64 = 28 * 24 * 60 * 60;
+/// Bound on Timeout rumors held per community: a flood can't grow it without end.
+const MAX_TIMEOUTS_HELD: usize = 10_000;
+
+/// Every address a Channel's posts arrive at: its read streams and, in a
+/// restricted Channel, its writer addresses (CORD-03 §1).
+pub fn chat_addresses(channel: &ChannelView) -> Vec<PublicKey> {
+    channel.streams.iter().map(|s| s.key.pubkey()).chain(channel.writers.iter().map(|w| w.pk)).collect()
+}
 
 impl PlaneSub {
     pub fn name(self) -> &'static str {
@@ -119,15 +133,6 @@ impl Status {
     }
 }
 
-/// Where a chat stream address leads.
-#[derive(Clone)]
-pub struct StreamRoute {
-    pub channel_id: String,
-    pub epoch: u64,
-    pub retired_at: Option<u64>,
-    pub key: StreamKey,
-}
-
 pub struct Community {
     pub b: Arc<Bridge>,
     pub id: String,
@@ -146,7 +151,11 @@ pub struct Community {
     editions: Vec<Edition>,
     edition_ids: HashSet<String>,
     pub channels: Vec<ChannelView>,
-    pub routes: HashMap<String, StreamRoute>,
+    /// Chat address (a read stream or a writer address) → channel id.
+    pub routes: HashMap<String, String>,
+    /// The Guestbook's Timeout rumors, by rumor id. Kept raw: whether one
+    /// counts is judged against the Roster as it stands (CORD-04 §8).
+    timeouts: HashMap<String, Opened>,
     /// channel id → portal.
     pub portals: HashMap<String, PortalRow>,
     /// channel id → an Armada admin's include/exclude decision.
@@ -215,16 +224,76 @@ impl Community {
     }
 
     async fn load(&mut self) -> Result<()> {
+        self.read_control_whole().await;
         for wrap in self.b.db.wraps(&self.id, "control").await? {
             if let Some(opened) = self.open_control(&wrap) {
                 self.add_edition(opened);
             }
+        }
+        for wrap in self.b.db.wraps(&self.id, "guestbook").await? {
+            self.take_timeout(&wrap);
         }
         self.settings = self.b.db.channel_settings(&self.id).await?.into_iter().collect();
         self.refold();
         self.try_rekeys().await;
         self.check_dissolved().await;
         Ok(())
+    }
+
+    /// Read the Control Plane whole, and the Guestbook as far back as a Timeout
+    /// can run, into the store. The live subscription's backlog is a relay's
+    /// newest few hundred wraps, so a Community past that (a few hundred
+    /// approval Grants will do it) folded from its newest editions alone, and
+    /// every Channel and Role defined before them was missing.
+    async fn read_control_whole(&mut self) {
+        let relays = self.relays();
+        let wrap = Kind::Custom(kinds::WRAP);
+        let authors = |streams: Vec<StreamKey>| streams.iter().map(|s| s.pk).collect::<Vec<PublicKey>>();
+        self.b.pool.register_auth_keys(&relays, self.m.control_streams().into_iter().chain(self.m.guestbook_streams()).filter_map(|s| s.sk.map(Keys::new)).collect());
+        let since = Timestamp::from(now_ms() / 1000 - TIMEOUT_LOOKBACK_SECS);
+        let reads = [
+            ("control", Filter::new().kind(wrap).authors(authors(self.m.control_streams()))),
+            ("guestbook", Filter::new().kind(wrap).authors(authors(self.m.guestbook_streams())).since(since)),
+        ];
+        for (plane, filter) in reads {
+            for event in super::query_all(&self.b.pool, &relays, filter).await {
+                if let Err(e) = self.b.db.store_wrap(&self.id, plane, &event).await {
+                    tracing::warn!(community = %self.id, error = %e, "could not store a wrap");
+                }
+            }
+        }
+    }
+
+    /// Hold a Guestbook wrap if it is a Timeout.
+    fn take_timeout(&mut self, wrap: &Event) {
+        let Some(stream) = self.m.guestbook_streams().into_iter().find(|s| s.pk == wrap.pubkey) else { return };
+        if let Ok(opened) = open_plane_wrap(wrap, &stream, Plane::Guestbook)
+            && opened.rumor.kind == kinds::TIMEOUT
+        {
+            self.hold_timeout(opened);
+        }
+    }
+
+    fn hold_timeout(&mut self, opened: Opened) {
+        if self.timeouts.len() < MAX_TIMEOUTS_HELD || self.timeouts.contains_key(&opened.rumor.id) {
+            self.timeouts.insert(opened.rumor.id.clone(), opened);
+        }
+    }
+
+    /// The Timeouts running now, judged against the current Roster.
+    pub fn timeouts(&self) -> HashMap<String, FoldedTimeout> {
+        let f = &self.folded;
+        let opened: Vec<Opened> = self.timeouts.values().cloned().collect();
+        fold_timeouts(&opened, now_ms(), &f.owner, &f.banned, |actor, target, citation| {
+            f.roster.can_act_on_member(actor, &f.owner, target, perm::MODERATE_MEMBERS) && f.citation_satisfied(&self.id_bytes, actor, citation)
+        })
+    }
+
+    /// How Armada's readers judge a post in a Channel (CORD-03 §1, CORD-04 §8).
+    pub fn judge(&self, channel_id: &str, opened: &Opened) -> Verdict {
+        let post = Post { author: opened.author(), kind: opened.rumor.kind, ms: opened.ms, edited_ms: None, tags: &opened.rumor.tags };
+        let public_until = self.m.public_until(&self.folded, channel_id);
+        judge_post(&self.folded, &self.id_bytes, channel_id, post, &self.timeouts(), now_ms(), public_until)
     }
 
     /// Re-fold the Control Plane and recompute everything derived from it.
@@ -238,14 +307,20 @@ impl Community {
             HashSet::new()
         };
         self.folded = fold_control(&self.editions, &self.id_bytes, &self.m.owner, None, (!snapshot.is_empty()).then_some(&snapshot));
+        // A sealed Private Channel's creator is readable only with its key and
+        // changes who may view it (CORD-04 §8), so the fold takes the creators
+        // the keys held open, as Armada's does.
+        if self.folded.ranked {
+            let creators = self.m.open_creators(&self.folded);
+            if !creators.is_empty() {
+                self.folded.roster.creators = creators;
+            }
+        }
         self.channels = self.m.channels(Some(&self.folded));
         self.routes.clear();
         for ch in &self.channels {
-            for s in &ch.streams {
-                self.routes.insert(
-                    s.key.pk_hex(),
-                    StreamRoute { channel_id: ch.id_hex.clone(), epoch: s.epoch, retired_at: s.retired_at, key: (&s.key).into() },
-                );
+            for pk in chat_addresses(ch) {
+                self.routes.insert(pk.to_hex(), ch.id_hex.clone());
             }
         }
         if let Some(meta) = &self.folded.metadata
@@ -282,7 +357,9 @@ impl Community {
         want.push((PlaneSub::Dissolved, vec![dissolved.pk_hex()], vec![Filter::new().kind(wrap).author(dissolved.pubkey())]));
 
         let chat: Vec<String> = self.routes.keys().cloned().collect();
-        auth.extend(self.routes.values().filter_map(|r| r.key.sk.clone().map(Keys::new)));
+        // A writer address signs with a key only its writers hold, so only the
+        // read streams are AUTHed as; relays serve a wrap to its read address.
+        auth.extend(self.channels.iter().flat_map(|c| c.streams.iter().map(|s| s.key.keys.clone())));
         let since = self.chat_since();
         let mut chat_filter = Filter::new().kind(wrap).authors(authors(&chat));
         if let Some(since) = since {
@@ -293,7 +370,8 @@ impl Community {
         }
         want.push((PlaneSub::Chat, chat.clone(), vec![chat_filter]));
 
-        let current: Vec<String> = self.channels.iter().map(|c| c.current().key.pk_hex()).collect();
+        let current: Vec<String> =
+            self.channels.iter().flat_map(|c| std::iter::once(c.current().key.pubkey()).chain(c.writers.iter().map(|w| w.pk))).map(|pk| pk.to_hex()).collect();
         let live = Filter::new().kind(Kind::Custom(kinds::WRAP_EPHEMERAL)).authors(authors(&current)).since(Timestamp::now());
         want.push((PlaneSub::Live, current.clone(), vec![live]));
 
@@ -392,6 +470,10 @@ impl Community {
         }
         let Some(stream) = self.m.guestbook_streams().into_iter().find(|s| s.pk == event.pubkey) else { return Ok(()) };
         let Ok(opened) = open_plane_wrap(&event, &stream, Plane::Guestbook) else { return Ok(()) };
+        if opened.rumor.kind == kinds::TIMEOUT {
+            self.hold_timeout(opened);
+            return Ok(());
+        }
         if opened.rumor.kind != kinds::KICK {
             return Ok(());
         }
@@ -501,7 +583,24 @@ impl Community {
     }
 
     async fn on_direct_invite(&mut self, invite: DirectInvite) {
-        let adopted = self.m.adopt_catch_up(&invite.bundle);
+        // Who sealed it, and whether the fold stands behind each key, before
+        // what it says: our npub is public and the community's id rides in every
+        // invite, so anyone can seal us a bundle naming a real channel at a
+        // higher epoch, which would move everything we mirror into a stream
+        // only they read.
+        let me = self.b.bot_hex();
+        let mut bundle = invite.bundle.clone();
+        bundle.channels.retain(|ch| {
+            let held = self.m.private_channels.iter().find(|h| h.id.eq_ignore_ascii_case(&ch.id)).map(|h| h.epoch);
+            match judge_vend(&self.folded, &me, &invite.inviter, ch, held) {
+                VendVerdict::Adopt => true,
+                verdict => {
+                    tracing::warn!(community = %self.id, sender = %invite.inviter, channel = %ch.id, ?verdict, "ignoring a vended channel key");
+                    false
+                }
+            }
+        });
+        let adopted = self.m.adopt_catch_up(&bundle);
         if adopted.is_empty() {
             return;
         }
@@ -706,6 +805,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         edition_ids: HashSet::new(),
         channels: vec![],
         routes: HashMap::new(),
+        timeouts: HashMap::new(),
         portals: HashMap::new(),
         settings: HashMap::new(),
         dissolved: false,
