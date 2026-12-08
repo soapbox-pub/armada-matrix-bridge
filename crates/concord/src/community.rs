@@ -598,7 +598,8 @@ impl Membership {
         let next = self.root_epoch + 1;
         let cid = self.id();
         let mut adopted: Option<(rekey::BaseBlob, String, u64)> = None;
-        let mut excluded = false;
+        // When the earliest rotation that left us out was published.
+        let mut excluded: Option<u64> = None;
         for set in rotations {
             if !self.honors_base_rotation(set, folded, self.root_epoch, &self.root_key()) || !set.has_blobs() {
                 continue;
@@ -607,7 +608,9 @@ impl Membership {
             let could_exclude = post_join && folded.roster.outranks_member(&set.rotator, &folded.owner, &me_hex);
             let blob = rekey::my_locator(&set.rotator, &me_hex, &set.scope_hex, set.new_epoch).and_then(|loc| set.find_blob(&loc));
             let Some(blob) = blob else {
-                excluded |= could_exclude;
+                if could_exclude {
+                    excluded = Some(excluded.map_or(set.published_ms(), |at| at.min(set.published_ms())));
+                }
                 continue;
             };
             let Ok(rotator) = nostr::prelude::PublicKey::from_hex(&set.rotator) else { continue };
@@ -635,11 +638,54 @@ impl Membership {
             self.excluded_at = None;
             return RekeyOutcome::AdoptedRoot(next);
         }
-        if excluded {
+        if let Some(at) = excluded {
+            // The root held retires when the Community left it, as an adopter's
+            // does: what arrives there later is from those it removed, or
+            // those who haven't moved, which no adopted reader takes.
+            for r in &mut self.held_roots {
+                if r.epoch == self.root_epoch && r.retired_at.is_none() {
+                    r.retired_at = Some(at / 1000);
+                }
+            }
             self.excluded_at = Some(next);
             return RekeyOutcome::Excluded(next);
         }
         RekeyOutcome::Nothing
+    }
+
+    /// Take a vetted invite back in after a rotation left us out (Armada
+    /// `refreshCurrent`): only while excluded, and only at the epoch that left
+    /// us out or later, since otherwise a bundle never moves a held base
+    /// (CORD-05 §1). The roots held stay readable as history; the bundle's
+    /// becomes current, its minter unknown as a joiner's is, and its Channel
+    /// keys join the held ones. Returns whether anything moved.
+    pub fn rejoin(&mut self, fresh: &Membership) -> bool {
+        let Some(excluded) = self.excluded_at else { return false };
+        if fresh.community_id != self.community_id || fresh.owner != self.owner || fresh.root_epoch < excluded || fresh.root_epoch <= self.root_epoch {
+            return false;
+        }
+        for r in &mut self.held_roots {
+            if r.epoch == self.root_epoch && r.retired_at.is_none() {
+                r.retired_at = Some(fresh.joined_at_ms / 1000);
+            }
+        }
+        self.held_roots.retain(|r| r.epoch != fresh.root_epoch);
+        self.held_roots.insert(
+            0,
+            HeldRoot { epoch: fresh.root_epoch, key: fresh.root.clone(), control_pk: fresh.control_pk.clone(), retired_at: None, refounder: None },
+        );
+        self.root = fresh.root.clone();
+        self.root_epoch = fresh.root_epoch;
+        self.control_pk = fresh.control_pk.clone();
+        self.control_root = None;
+        self.excluded_at = None;
+        self.joined_at_ms = fresh.joined_at_ms;
+        for ch in &fresh.private_channels {
+            if let Some(key) = hex32(&ch.key) {
+                self.adopt_channel_key(&ch.id, ch.epoch, &key);
+            }
+        }
+        true
     }
 
     /// The address the held epoch's own Refoundings arrived at, derived from
@@ -984,6 +1030,33 @@ mod rotation_tests {
         // Left out of a rotation that carries blobs: that is a removal.
         let without = rotation(&m, &owner, &[(&other, blob(&m, 1, &random32(), 136))], None);
         assert_eq!(m.apply_base_rotations(&without, &f, &me), RekeyOutcome::Excluded(1));
+    }
+
+    #[test]
+    fn left_out_the_root_retires_and_a_later_rotation_or_invite_takes_us_back() {
+        let (mut m, owner, me, f) = world();
+        let start = m.clone();
+        let other = Keys::generate();
+        let without = rotation(&m, &owner, &[(&other, blob(&m, 1, &random32(), 136))], None);
+        assert_eq!(m.apply_base_rotations(&without, &f, &me), RekeyOutcome::Excluded(1));
+        assert_eq!(m.excluded_at, Some(1));
+        assert_eq!(m.held_roots[0].retired_at, Some(without[0].published_ms() / 1000), "nothing posted at the root left behind since is read");
+        // A rotation at the same epoch that carries our blob takes us back in.
+        let root = random32();
+        let with = rotation(&m, &owner, &[(&me, blob(&m, 1, &root, 136))], None);
+        assert_eq!(m.apply_base_rotations(&with, &f, &me), RekeyOutcome::AdoptedRoot(1));
+        assert_eq!((m.excluded_at, m.root.clone()), (None, to_hex(&root)));
+
+        // So does a vetted invite, only while left out and only from that epoch on.
+        let mut m = start.clone();
+        let fresh = Membership { root: to_hex(&random32()), root_epoch: 2, joined_at_ms: 20_000_000, ..start.clone() };
+        assert!(!m.rejoin(&fresh), "a bundle never moves a base held");
+        m.apply_base_rotations(&without, &f, &me);
+        assert!(!m.rejoin(&Membership { root_epoch: 0, ..fresh.clone() }));
+        assert!(m.rejoin(&fresh));
+        assert_eq!((m.root_epoch, m.root.clone(), m.excluded_at, m.joined_at_ms), (2, fresh.root.clone(), None, 20_000_000));
+        assert_eq!(m.held_roots.iter().map(|r| r.epoch).collect::<Vec<_>>(), vec![2, 0], "the root left behind stays readable as history");
+        assert!(!m.rejoin(&fresh), "taken back once");
     }
 
     #[test]
