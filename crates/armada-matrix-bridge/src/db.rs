@@ -17,6 +17,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (3, include_str!("../migrations/0003_bridged_role.sql")),
     (4, include_str!("../migrations/0004_judged_rows.sql")),
     (5, include_str!("../migrations/0005_status_reason.sql")),
+    (6, include_str!("../migrations/0006_own_wraps.sql")),
 ];
 
 #[derive(Clone)]
@@ -79,6 +80,17 @@ pub struct ReactionRow {
     pub author: String,
     pub key: String,
     pub origin: String,
+}
+
+/// A chat wrap this bridge published (`own_wraps`).
+#[derive(Clone, Debug)]
+pub struct OwnWrapRow {
+    pub channel_id: String,
+    pub wrap_id: String,
+    pub stream_pk: String,
+    pub author: String,
+    pub rumor_id: String,
+    pub uploads: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +229,55 @@ impl Db {
     pub async fn wraps(&self, cid: &str, plane: &str) -> Result<Vec<nostr::prelude::Event>> {
         let rows = self.all("SELECT event FROM plane_wraps WHERE community_id = $1 AND plane = $2 ORDER BY created_at", &[&cid, &plane]).await?;
         Ok(rows.iter().filter_map(|r| nostr::prelude::Event::from_json(r.get::<_, serde_json::Value>(0).to_string()).ok()).collect())
+    }
+
+    // ── Own wraps ───────────────────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_own_wrap(&self, cid: &str, channel: &str, wrap_id: &str, stream_pk: &str, author: &str, rumor_id: &str, uploads: &[String]) -> Result<()> {
+        self.exec(
+            "INSERT INTO own_wraps (community_id, channel_id, wrap_id, stream_pk, author, rumor_id, uploads) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+            &[&cid, &channel, &wrap_id, &stream_pk, &author, &rumor_id, &uploads],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The oldest `limit` wraps this bridge sent to any of `channels`.
+    pub async fn own_wraps_in(&self, cid: &str, channels: &[String], limit: i64) -> Result<Vec<OwnWrapRow>> {
+        let rows = self
+            .all(
+                "SELECT channel_id, wrap_id, stream_pk, author, rumor_id, uploads FROM own_wraps WHERE community_id = $1 AND channel_id = ANY($2) ORDER BY created_at LIMIT $3",
+                &[&cid, &channels, &limit],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| OwnWrapRow { channel_id: r.get(0), wrap_id: r.get(1), stream_pk: r.get(2), author: r.get(3), rumor_id: r.get(4), uploads: r.get(5) })
+            .collect())
+    }
+
+    pub async fn forget_own_wrap(&self, cid: &str, wrap_id: &str) -> Result<()> {
+        self.exec("DELETE FROM own_wraps WHERE community_id = $1 AND wrap_id = $2", &[&cid, &wrap_id]).await?;
+        Ok(())
+    }
+
+    /// Whether a blob uploaded for a rumor in `channel` is named anywhere
+    /// else this bridge knows of: another of its own rumors, or a message it
+    /// mirrored outside the Channel (a forward carries the `imeta`).
+    pub async fn upload_used_elsewhere(&self, cid: &str, channel: &str, url: &str, hash: &str) -> Result<bool> {
+        let own = self
+            .one("SELECT 1 FROM own_wraps WHERE $3 = ANY(uploads) AND NOT (community_id = $1 AND channel_id = $2) LIMIT 1", &[&cid, &channel, &url])
+            .await?
+            .is_some();
+        if own {
+            return Ok(true);
+        }
+        let pattern = format!("%{hash}%");
+        Ok(self
+            .one("SELECT 1 FROM messages WHERE tags::text LIKE $3 AND NOT (community_id = $1 AND channel_id = $2) LIMIT 1", &[&cid, &channel, &pattern])
+            .await?
+            .is_some())
     }
 
     // ── Portals ─────────────────────────────────────────────────────────────

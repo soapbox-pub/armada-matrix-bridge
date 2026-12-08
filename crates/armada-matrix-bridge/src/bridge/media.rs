@@ -94,16 +94,42 @@ pub async fn download_imeta(b: &Bridge, imeta: &Imeta) -> Result<Attachment> {
     Ok(Attachment { bytes, mime, name, dim: imeta.dim, duration: imeta.duration, alt: imeta.alt.clone() })
 }
 
-/// The BUD-01/02 upload authorization: a kind-24242 event, base64 in the header.
-fn blossom_auth(keys: &Keys, sha256: &str) -> Result<String> {
+/// The BUD-01/02 authorization for `verb` (`upload` or `delete`) of one blob:
+/// a kind-24242 event, base64 in the header.
+fn blossom_auth(keys: &Keys, verb: &str, sha256: &str) -> Result<String> {
     let expiration = Timestamp::now().as_secs() + 300;
     let tags = [
-        Tag::parse(["t", "upload"])?,
+        Tag::parse(["t", verb])?,
         Tag::parse(["x", sha256])?,
         Tag::parse(["expiration".to_string(), expiration.to_string()])?,
     ];
-    let event = nostr::event::FinalizeEvent::finalize(UnsignedEvent::new(keys.public_key(), Timestamp::now(), Kind::Custom(24242), tags, "Upload"), keys)?;
+    let content = if verb == "delete" { "Delete" } else { "Upload" };
+    let event = nostr::event::FinalizeEvent::finalize(UnsignedEvent::new(keys.public_key(), Timestamp::now(), Kind::Custom(24242), tags, content), keys)?;
     Ok(format!("Nostr {}", STANDARD.encode(event.as_json())))
+}
+
+/// The sha256 a Blossom URL names: its last path segment, less any extension.
+pub fn blob_hash(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next()?;
+    let last = path.rsplit('/').next()?;
+    let hash = last.split('.').next()?.to_lowercase();
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+}
+
+/// Delete a blob `keys` uploaded from the server its URL names (BUD-02
+/// `DELETE /<sha256>`). A server that no longer holds it has nothing to delete.
+pub async fn delete_blob(b: &Bridge, keys: &Keys, url: &str) -> Result<()> {
+    let hash = blob_hash(url).ok_or_else(|| anyhow!("not a Blossom URL"))?;
+    let origin = check_url(url)?.origin().ascii_serialization();
+    let res = b
+        .http
+        .delete(format!("{origin}/{hash}"))
+        .header("Authorization", blossom_auth(keys, "delete", &hash)?)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    anyhow::ensure!(res.status().is_success() || res.status() == reqwest::StatusCode::NOT_FOUND, "{origin}: {}", res.status());
+    Ok(())
 }
 
 /// Upload a blob to the first Blossom server that takes it, authorized by
@@ -116,7 +142,7 @@ pub async fn upload_blob(b: &Bridge, keys: &Keys, blob: Vec<u8>) -> Result<Strin
         let res = b
             .http
             .put(&endpoint)
-            .header("Authorization", blossom_auth(keys, &x)?)
+            .header("Authorization", blossom_auth(keys, "upload", &x)?)
             .header("Content-Type", "application/octet-stream")
             .timeout(Duration::from_secs(120))
             .body(blob.clone())
@@ -163,5 +189,18 @@ pub fn msgtype(mime: &str) -> &'static str {
         Some("video") => "m.video",
         Some("audio") => "m.audio",
         _ => "m.file",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blob_hash;
+
+    #[test]
+    fn a_blob_url_names_its_hash() {
+        let h = "ab".repeat(32);
+        assert_eq!(blob_hash(&format!("https://blossom.example/{h}")), Some(h.clone()));
+        assert_eq!(blob_hash(&format!("https://blossom.example/{}.png?x=1", h.to_uppercase())), Some(h));
+        assert_eq!(blob_hash("https://blossom.example/not-a-hash.png"), None);
     }
 }

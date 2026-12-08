@@ -190,6 +190,18 @@ pub struct Community {
     subscribed: HashMap<PlaneSub, Vec<String>>,
     /// Newest chat wrap seen, for catching up after downtime.
     chat_cursor: Option<u64>,
+    /// Deleted Channels as last folded, and the deletion of the bridge's own
+    /// wraps in them (CORD-03 §2).
+    deleted: HashSet<String>,
+    scrub: Arc<Scrub>,
+}
+
+/// The bridge's own wraps in deleted Channels: being deleted, or owed a
+/// retry because a drain stopped short.
+#[derive(Default)]
+pub struct Scrub {
+    running: std::sync::atomic::AtomicBool,
+    owed: std::sync::atomic::AtomicBool,
 }
 
 impl Community {
@@ -594,12 +606,14 @@ impl Community {
     pub async fn publish(&self, rumor: &Rumor, plane: Plane, stream: &StreamKey, author: &Keys, mut opts: WrapOptions) -> Result<Event> {
         // A chat wrap's `p` is its author's wrap-owner key, so the author (any
         // instance of this bridge) can find and delete it later (CORD-01 §Deletions).
+        let mut owned = false;
         if plane == Plane::Chat
             && !opts.ephemeral
             && opts.p.is_none()
             && let Some(id) = concord::hex32(&rumor.id)
         {
             opts.p = Some(concord::derive::wrap_owner_key(author.secret_key(), &stream.pk.to_bytes(), &id).public_key());
+            owned = true;
         }
         let wrap = seal_and_wrap(rumor, plane, stream, author, opts)?;
         // Relays drop an event past 64 KB (CORD-02 Appendix B): refuse here,
@@ -607,6 +621,14 @@ impl Community {
         anyhow::ensure!(wrap.as_json().len() <= concord::stream::MAX_EVENT_BYTES, "the message is too large for a relay event once encrypted");
         let res = self.b.pool.publish(&self.relays(), &wrap, Duration::from_secs(10)).await;
         anyhow::ensure!(!res.accepted.is_empty(), "no relay accepted the event: {:?}", res.rejected);
+        if owned && let Some(channel) = rumor.tag_value("channel") {
+            // Kept so a deleted Channel's can come off the relays (CORD-03 §2).
+            let uploads: Vec<String> = rumor.tags_named("imeta").filter_map(concord::media::Imeta::parse).map(|m| m.url).collect();
+            let recorded = self.b.db.record_own_wrap(&self.id, channel, &wrap.id.to_hex(), &stream.pk.to_hex(), &author.public_key().to_hex(), &rumor.id, &uploads).await;
+            if let Err(e) = recorded {
+                tracing::warn!(community = %self.id, error = %e, "could not record a wrap the bridge sent");
+            }
+        }
         Ok(wrap)
     }
 
@@ -685,6 +707,7 @@ impl Community {
         }
         let newly: Vec<String> = self.folded.banned.difference(&banned_before).cloned().collect();
         self.drop_banned(newly).await;
+        self.scrub_deleted();
         // A ledger that gained an entry (a stop, a new writer) may stand behind
         // less than it did: what's mirrored there is judged again.
         let moved: Vec<String> = self.folded.writers.iter().filter(|(ch, l)| ledgers_before.get(*ch) != Some(l)).map(|(ch, _)| ch.clone()).collect();
@@ -699,6 +722,47 @@ impl Community {
             tracing::warn!(community = %self.id, error = %e, "failed to reconcile portals");
         }
         Box::pin(super::to_matrix::retry_waiting(self)).await;
+    }
+
+    /// Deleted Channels: let go of what's waiting in them, and take the
+    /// bridge's own wraps there off the relays, with the files uploaded for
+    /// them that nothing else names (CORD-03 §2), paced in a task of its own so
+    /// a large Channel neither floods the relays nor holds up the community. A
+    /// Channel newly deleted starts it, and a drain that stopped short is
+    /// tried again. The Channel's keys stay: a Roster change can undo a deletion.
+    fn scrub_deleted(&mut self) {
+        use std::sync::atomic::Ordering;
+        let deleted: HashSet<String> = self.folded.channels.values().filter(|c| c.deleted).map(|c| c.channel_id_hex.clone()).collect();
+        for ch in deleted.difference(&self.deleted) {
+            self.waiting.forget_channel(ch);
+            self.scrub.owed.store(true, Ordering::Release);
+        }
+        self.deleted = deleted;
+        if self.deleted.is_empty() || !self.scrub.owed.load(Ordering::Acquire) || self.scrub.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.scrub.owed.store(false, Ordering::Release);
+        let channels: Vec<String> = self.deleted.iter().cloned().collect();
+        let planes = self.plane_keys(&channels);
+        tokio::spawn(drain_scrubs(self.b.clone(), self.id.clone(), self.relays(), channels, planes, self.scrub.clone()));
+    }
+
+    /// The plane secrets held for `channels`, by address: each held root's
+    /// plane, and each key held of a private one.
+    fn plane_keys(&self, channels: &[String]) -> HashMap<String, Keys> {
+        let mut out = HashMap::new();
+        for ch in channels {
+            let Some(id) = concord::hex32(ch) else { continue };
+            let roots = self.m.held_roots.iter().map(|r| (r.key.as_str(), r.epoch));
+            let held = self.m.private_channels.iter().filter(|c| c.id == *ch).flat_map(|h| std::iter::once((h.key.as_str(), h.epoch)).chain(h.priors.iter().map(|p| (p.key.as_str(), p.epoch))));
+            for (key, epoch) in roots.chain(held) {
+                if let Some(key) = concord::hex32(key) {
+                    let g = concord::derive::channel_group_key(&key, &id, epoch);
+                    out.insert(g.pk_hex(), g.keys);
+                }
+            }
+        }
+        out
     }
 
     /// Take banned members off Matrix: their ghosts leave the rooms and what
@@ -1176,6 +1240,7 @@ impl Community {
                         self.restore_bot_join().await;
                     }
                     super::to_matrix::retry_waiting(&mut self).await;
+                    self.scrub_deleted();
                     // Also heals a reconcile that failed partway (e.g. a homeserver error).
                     if self.status == Status::Active && let Err(e) = super::portals::reconcile(&mut self).await {
                         tracing::warn!(community = %self.id, error = %format!("{e:#}"), "reconcile failed");
@@ -1221,6 +1286,86 @@ impl Community {
     }
 }
 
+/// One wrap a second: a large Channel leaves the relays without flooding them.
+const SCRUB_PACE: Duration = Duration::from_secs(1);
+/// A wrap's deletion outlives any honest re-broadcast of it, then leaves (Armada's 90 days).
+const WRAP_DELETION_EXPIRY_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Work through the bridge's own wraps in `channels`, oldest first. One that
+/// no relay would take a deletion for stops the drain, owed again on a later
+/// tick, so a relay outage never loses the rest.
+async fn drain_scrubs(b: Arc<Bridge>, cid: String, relays: Vec<String>, channels: Vec<String>, planes: HashMap<String, Keys>, scrub: Arc<Scrub>) {
+    use std::sync::atomic::Ordering;
+    let mut done = 0usize;
+    'drain: loop {
+        let rows = match b.db.own_wraps_in(&cid, &channels, 50).await {
+            Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) => break,
+            Err(e) => {
+                tracing::warn!(community = %cid, error = %e, "could not read the wraps to delete");
+                scrub.owed.store(true, Ordering::Release);
+                break;
+            }
+        };
+        for row in rows {
+            if let Err(e) = scrub_one(&b, &cid, &relays, &planes, &row).await {
+                tracing::debug!(community = %cid, wrap = %row.wrap_id, error = %format!("{e:#}"), "a wrap's deletion didn't go out; retrying later");
+                scrub.owed.store(true, Ordering::Release);
+                break 'drain;
+            }
+            done += 1;
+            tokio::time::sleep(SCRUB_PACE).await;
+        }
+    }
+    if done > 0 {
+        tracing::info!(community = %cid, done, "deleted the bridge's own wraps from deleted channels");
+    }
+    scrub.running.store(false, Ordering::Release);
+}
+
+/// Delete one of the bridge's wraps by its owner key (CORD-01 §Deletions), and
+/// by the plane's where held, for relays that judge by author; then the files
+/// uploaded for it that nothing else names.
+async fn scrub_one(b: &Bridge, cid: &str, relays: &[String], planes: &HashMap<String, Keys>, row: &crate::db::OwnWrapRow) -> Result<()> {
+    let author = if row.author == b.bot_hex() {
+        Some(b.bot.clone())
+    } else {
+        b.db.puppet_mxid(&row.author).await?.map(|mxid| b.keys.puppet(&mxid))
+    };
+    // Its author's key is no longer derivable here: nothing can delete it.
+    let (Some(author), Some(address), Some(rumor_id)) = (author, concord::hex32(&row.stream_pk), concord::hex32(&row.rumor_id)) else {
+        return b.db.forget_own_wrap(cid, &row.wrap_id).await;
+    };
+    let owner = concord::derive::wrap_owner_key(author.secret_key(), &address, &rumor_id);
+    let res = b.pool.publish(relays, &wrap_deletion(&row.wrap_id, &owner)?, Duration::from_secs(10)).await;
+    anyhow::ensure!(!res.accepted.is_empty(), "no relay took it: {:?}", res.rejected);
+    if let Some(plane) = planes.get(&row.stream_pk) {
+        let _ = b.pool.publish(relays, &wrap_deletion(&row.wrap_id, plane)?, Duration::from_secs(10)).await;
+    }
+    for url in &row.uploads {
+        let Some(hash) = super::media::blob_hash(url) else { continue };
+        if b.db.upload_used_elsewhere(cid, &row.channel_id, url, &hash).await? {
+            continue;
+        }
+        if let Err(e) = super::media::delete_blob(b, &author, url).await {
+            tracing::debug!(community = %cid, %url, error = %format!("{e:#}"), "couldn't delete an upload");
+        }
+    }
+    b.db.forget_own_wrap(cid, &row.wrap_id).await
+}
+
+/// A NIP-09 deletion of one giftwrap, expiring once nothing could re-broadcast it.
+fn wrap_deletion(wrap_id: &str, keys: &Keys) -> Result<Event> {
+    let expiration = Timestamp::now().as_secs() + WRAP_DELETION_EXPIRY_SECS;
+    let tags = [
+        nostr::prelude::Tag::parse(["e", wrap_id])?,
+        nostr::prelude::Tag::parse(["k".to_string(), kinds::WRAP.to_string()])?,
+        nostr::prelude::Tag::parse(["expiration".to_string(), expiration.to_string()])?,
+    ];
+    let event = nostr::prelude::UnsignedEvent::new(keys.public_key(), Timestamp::now(), Kind::EventDeletion, tags, "");
+    Ok(nostr::event::FinalizeEvent::finalize(event, keys)?)
+}
+
 fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community {
     Community {
         id_bytes: m.id(),
@@ -1257,6 +1402,8 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         emoji_up: HashMap::new(),
         subscribed: HashMap::new(),
         chat_cursor: None,
+        deleted: HashSet::new(),
+        scrub: Arc::default(),
         b,
     }
 }
@@ -1291,6 +1438,7 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     }
     let banned: Vec<String> = c.folded.banned.iter().cloned().collect();
     c.drop_banned(banned).await;
+    c.scrub_deleted();
     if c.status != Status::Revoked {
         c.on_departures().await;
     }

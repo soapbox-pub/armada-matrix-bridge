@@ -110,6 +110,12 @@ impl Waiting {
         self.bytes = 0;
         std::mem::take(&mut self.posts).into_iter().map(|(e, _, _)| e).collect()
     }
+
+    /// Let go of what a deleted Channel had waiting (CORD-03 §2).
+    pub fn forget_channel(&mut self, channel_id: &str) {
+        self.posts.retain(|(_, ch, _)| ch != channel_id);
+        self.bytes = self.posts.iter().map(|(e, _, _)| e.content.len()).sum();
+    }
 }
 
 /// Judge what is waiting again, after the ledger, Roster or Guestbook moved

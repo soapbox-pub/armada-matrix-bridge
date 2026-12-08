@@ -267,6 +267,10 @@ The workspace has three crates.
     standing is redacted. From Matrix it sends only what Armada will take, at a
     restricted channel's writer address (with a whole or scoped certificate)
     when the sender holds its key.
+  - **Deleted channels:** when Armada deletes a channel, its room stays on
+    Matrix as an archive, and the bridge deletes the wraps it sent there from
+    the relays (by the owner key each was given, CORD-01 §Deletions) and the
+    files it uploaded for them that nothing else names, one a second.
   - **Storage:** community keys are kept in Postgres, sealed with AES-256-GCM.
     Control, guestbook, rekey and access wraps are stored as received
     (ciphertext) and re-folded on start.
@@ -294,8 +298,6 @@ bun tools/vectors/gen.ts > crates/concord/tests/vectors/armada.json   # run from
 - **Double puppeting:** Matrix users posting under their own existing Armada
   key, instead of a derived one.
 - **NIP-29 / Buzz:** relay-hosted groups aren't supported, only Concord.
-- **Deleting its own wraps** when a channel is deleted (a SHOULD in CORD-03 §2)
-  isn't done.
 
 ## License
 
