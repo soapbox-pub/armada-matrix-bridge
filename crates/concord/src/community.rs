@@ -94,6 +94,35 @@ pub struct Membership {
     /// A complete rotation excluded us at this epoch: read-only from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_at: Option<u64>,
+    /// Past epochs of Private Channels handed over read-only (CORD-03 §5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_views: Vec<HeldView>,
+}
+
+/// A past epoch of a Private Channel a member reads but can't write (CORD-03
+/// §5): where its messages are and the key that opens them, never the secret.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldView {
+    pub channel: String,
+    pub epoch: u64,
+    /// The epoch's Chat Plane address, x-only hex.
+    pub address: String,
+    pub conv_key: String,
+}
+
+/// A [`HeldView`] as a Channel reads it: it opens the epoch's wraps and signs
+/// none, so a relay that serves the plane only to its own key won't serve it.
+#[derive(Clone, Debug)]
+pub struct ViewStream {
+    pub epoch: u64,
+    pub pk: nostr::prelude::PublicKey,
+    pub conv_key: Bytes32,
+}
+
+impl ViewStream {
+    pub fn stream(&self) -> StreamKey {
+        StreamKey { pk: self.pk, conv_key: self.conv_key, sk: None, restricted: true }
+    }
 }
 
 /// One readable stream of a Channel.
@@ -130,6 +159,8 @@ pub struct ChannelView {
     pub view: Option<String>,
     /// Newest first; `streams[0]` is where writes go, unless a Writers ledger restricts it.
     pub streams: Vec<ChannelStream>,
+    /// A Private Channel's past epochs held read-only, none a stream covers.
+    pub views: Vec<ViewStream>,
     /// Every writer address the Channel's ledger names, live and retired.
     pub writers: Vec<WriterStream>,
     /// When a converted Channel went private, unix ms, from its opened seal
@@ -219,6 +250,7 @@ impl Membership {
             name,
             joined_at_ms: now_ms,
             excluded_at: None,
+            history_views: vec![],
         }
     }
 
@@ -265,6 +297,7 @@ impl Membership {
             name: bundle.name.clone(),
             joined_at_ms: now_ms,
             excluded_at: None,
+            history_views: vec![],
         }
     }
 
@@ -387,6 +420,10 @@ impl Membership {
                 }
                 streams
             };
+            let views = match held {
+                Some(h) if def.private => self.views_of(h),
+                _ => vec![],
+            };
             let field = |k: &str| opened.as_ref().and_then(|o| o.metadata.get(k)).and_then(serde_json::Value::as_str).map(str::to_owned);
             let name = match (&opened, held) {
                 (Some(_), _) => field("name").unwrap_or_default(),
@@ -416,6 +453,7 @@ impl Membership {
                 rank,
                 view,
                 streams,
+                views,
                 writers: folded
                     .and_then(|f| f.writers.get(&def.channel_id_hex))
                     .map(|l| {
@@ -444,6 +482,7 @@ impl Membership {
                 rank: None,
                 view: None,
                 streams: private_streams(held, &id),
+                views: self.views_of(held),
                 writers: Vec::new(),
                 public_until: None,
             });
@@ -546,6 +585,43 @@ impl Membership {
                 true
             }
         }
+    }
+
+    /// The past epochs of `held` this member reads only by view, newest first.
+    fn views_of(&self, held: &PrivateChannelKey) -> Vec<ViewStream> {
+        let keyed = |e: u64| e == held.epoch || held.priors.iter().any(|p| p.epoch == e);
+        let mut views: Vec<ViewStream> = self
+            .history_views
+            .iter()
+            .filter(|v| v.channel == held.id && !keyed(v.epoch))
+            .filter_map(|v| Some(ViewStream { epoch: v.epoch, pk: nostr::prelude::PublicKey::from_hex(&v.address).ok()?, conv_key: hex32(&v.conv_key)? }))
+            .collect();
+        views.sort_by_key(|v| std::cmp::Reverse(v.epoch));
+        views
+    }
+
+    /// Take the read-only history `deliveries` hand `me` for a Private Channel
+    /// held here (CORD-03 §5, Armada `adoptHistoryDeliveries`): only from a
+    /// deliverer [`crate::delivery::history_trusted`] takes, and only an epoch
+    /// below the one held that no key or view here covers. A blob that won't
+    /// open is never a verdict. Returns how many epochs it took.
+    pub fn adopt_history(&mut self, channel_id_hex: &str, deliveries: &[crate::delivery::ParsedDelivery], folded: &FoldedControl, me: &nostr::prelude::Keys) -> usize {
+        let id = channel_id_hex.to_lowercase();
+        let (Some(held), Some(cid)) = (self.private_channels.iter().find(|c| c.id == id), hex32(&id)) else { return 0 };
+        let mut have: std::collections::HashSet<u64> = held.priors.iter().map(|p| p.epoch).chain([held.epoch]).collect();
+        have.extend(self.history_views.iter().filter(|v| v.channel == id).map(|v| v.epoch));
+        let current = held.epoch;
+        let mut taken = 0;
+        for d in deliveries {
+            if d.new_epoch >= current || have.contains(&d.new_epoch) || !crate::delivery::history_trusted(folded, &id, &d.deliverer) {
+                continue;
+            }
+            let Some((address, conv_key)) = crate::delivery::open_history_view(d, me, &cid) else { continue };
+            self.history_views.push(HeldView { channel: id.clone(), epoch: d.new_epoch, address: address.to_hex(), conv_key: to_hex(&conv_key) });
+            have.insert(d.new_epoch);
+            taken += 1;
+        }
+        taken
     }
 
     /// A Channel's access plane at the current root epoch (CORD-03 §5).

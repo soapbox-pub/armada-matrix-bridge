@@ -141,6 +141,35 @@ pub fn open_access_key(d: &ParsedDelivery, me: &Keys, channel_id: &Bytes32) -> O
     })
 }
 
+/// Whether a reader takes read-only history `deliverer` handed over for a
+/// Channel (CORD-03 §5, Armada's `trusted`): the owner, or an unbanned member
+/// the fold lets view it.
+pub fn history_trusted(folded: &FoldedControl, channel_id_hex: &str, deliverer: &str) -> bool {
+    deliverer == folded.owner
+        || (!folded.banned.contains(deliverer) && folded.roster.channel_permissions(&folded.owner, deliverer, channel_id_hex, true) & perm::VIEW_CHANNEL != 0)
+}
+
+/// Open my blob of a history delivery (CORD-03 §5, Armada
+/// `decodeHistoryPlaintext`): a past epoch's Chat Plane address and
+/// conversation key, from `history_scope ‖ epoch ‖ address ‖ conversation key`,
+/// refused for another scope, epoch or width so it can't pass for a current key.
+pub fn open_history_view(d: &ParsedDelivery, me: &Keys, channel_id: &Bytes32) -> Option<(PublicKey, Bytes32)> {
+    let scope = crate::derive::history_scope(channel_id);
+    if d.form != "history" || d.scope_hex != crate::to_hex(&scope) {
+        return None;
+    }
+    let locator = my_locator(&d.deliverer, &me.public_key().to_hex(), &d.scope_hex, d.new_epoch)?;
+    let deliverer = PublicKey::from_hex(&d.deliverer).ok()?;
+    d.blobs.iter().filter(|b| b.locator.eq_ignore_ascii_case(&locator)).find_map(|b| {
+        let plain = crate::rekey::open_blob(b, me.secret_key(), &deliverer).ok()?;
+        if plain.len() != 104 || plain[..32] != scope || plain[32..40] != d.new_epoch.to_be_bytes() {
+            return None;
+        }
+        let address = PublicKey::from_slice(&plain[40..72]).ok()?;
+        Some((address, plain[72..104].try_into().ok()?))
+    })
+}
+
 /// At most this many blobs in an event that hands its recipients writer certificates.
 pub const MAX_CERTIFIED_BLOBS_PER_EVENT: usize = 48;
 

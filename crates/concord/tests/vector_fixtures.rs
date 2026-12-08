@@ -280,3 +280,61 @@ fn every_fuzzed_channel_plane_folds_as_vector_folds_it() {
     }
     assert!(failures.is_empty(), "{} divergences from Vector:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// Read Message History as Vector delivered it (CORD-03 §5; Armada's
+/// `cord25.history.test.ts`): the reader takes the Channel's key from the
+/// access plane and the earlier epoch only as a view, reads that epoch's
+/// message through it and signs nothing there; a member denied history is
+/// handed none.
+#[test]
+fn history_vector_delivered_is_read_through_a_view() {
+    use concord::community::Membership;
+    use concord::delivery::{open_access_key, parse_delivery};
+    use concord::nostr::prelude::Keys;
+
+    let f = fixture("history");
+    let actors = fixture("history.actors");
+    let c = &f["community"];
+    let events: Vec<Event> = serde_json::from_value(f["events"].clone()).unwrap();
+    let folded = fold_control(&editions(c, &f["events"]), &hex32(s(&c["id"])).unwrap(), s(&c["owner"]), None, None);
+    let channel = s(&actors["channel"]);
+    let ch = hex32(channel).unwrap();
+    let bundle = json!({
+        "community_id": c["id"], "owner": c["owner"], "owner_salt": c["owner_salt"], "community_root": c["root"],
+        "root_epoch": c["root_epoch"], "control_pk": c["control_pk"], "channels": [], "relays": [], "name": "x",
+    });
+    let joined = Membership::from_bundle(&serde_json::from_value::<concord::invite::InviteBundle>(bundle).unwrap().validate().unwrap(), 0);
+    let plane: StreamKey = (&joined.access_plane(&ch)).into();
+    let deliveries: Vec<_> = events.iter().filter(|e| e.pubkey == plane.pk).filter_map(|e| parse_delivery(&open_plane_wrap(e, &plane, Plane::Rekey).ok()?)).collect();
+    let texts = |m: &Membership| -> Vec<String> {
+        let view = m.channels(Some(&folded)).into_iter().find(|v| v.id_hex == channel).unwrap();
+        let keys: Vec<StreamKey> = view.streams.iter().map(|s| (&s.key).into()).chain(view.views.iter().map(|v| v.stream())).collect();
+        let mut out: Vec<String> = events
+            .iter()
+            .filter_map(|e| {
+                let o = open_plane_wrap(e, keys.iter().find(|k| k.pk == e.pubkey)?, Plane::Chat).ok()?;
+                (o.rumor.kind == concord::kinds::MESSAGE && !o.rumor.content.is_empty()).then(|| o.rumor.content.clone())
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    let reader = Keys::parse(s(&actors["reader_secret"])).unwrap();
+    let mut m = joined.clone();
+    let (epoch, key) = deliveries.iter().filter(|d| d.form == "access").find_map(|d| open_access_key(d, &reader, &ch)).unwrap();
+    assert_eq!(epoch, actors["epoch_before_duty"].as_u64().unwrap());
+    assert!(m.adopt_channel_key(channel, epoch, &key));
+    assert_eq!(texts(&m), ["later"]);
+    assert_eq!(m.adopt_history(channel, &deliveries, &folded, &reader), 1);
+    assert_eq!(m.adopt_history(channel, &deliveries, &folded, &reader), 0, "taken once");
+    let view = m.channels(Some(&folded)).into_iter().find(|v| v.id_hex == channel).unwrap();
+    assert_eq!(view.views.iter().map(|v| v.epoch).collect::<Vec<_>>(), [actors["first_epoch"].as_u64().unwrap()]);
+    assert!(view.views[0].stream().sk.is_none(), "read-only: it signs nothing");
+    assert_eq!(texts(&m), ["early", "later"]);
+
+    let denied = Keys::parse(s(&actors["denied_secret"])).unwrap();
+    let mut d = joined.clone();
+    d.adopt_channel_key(channel, actors["epoch_after_duty"].as_u64().unwrap(), &[1; 32]);
+    assert_eq!(d.adopt_history(channel, &deliveries, &folded, &denied), 0);
+}
