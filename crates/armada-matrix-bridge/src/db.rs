@@ -16,6 +16,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (2, include_str!("../migrations/0002_linked_rooms.sql")),
     (3, include_str!("../migrations/0003_bridged_role.sql")),
     (4, include_str!("../migrations/0004_judged_rows.sql")),
+    (5, include_str!("../migrations/0005_status_reason.sql")),
 ];
 
 #[derive(Clone)]
@@ -36,6 +37,8 @@ pub struct CommunityRow {
     pub management_room: Option<String>,
     pub mode: String,
     pub bridged_role: Option<String>,
+    /// Why it was revoked.
+    pub status_reason: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,10 +163,15 @@ impl Db {
 
     pub async fn set_status(&self, id: &str, status: &str, approved_by: Option<&str>) -> Result<()> {
         self.exec(
-            "UPDATE communities SET status = $2, approved_by = COALESCE($3, approved_by), updated_at = now() WHERE community_id = $1",
+            "UPDATE communities SET status = $2, approved_by = COALESCE($3, approved_by), status_reason = NULL, updated_at = now() WHERE community_id = $1",
             &[&id, &status, &approved_by],
         )
         .await?;
+        Ok(())
+    }
+
+    pub async fn revoke(&self, id: &str, reason: &str) -> Result<()> {
+        self.exec("UPDATE communities SET status = 'revoked', status_reason = $2, updated_at = now() WHERE community_id = $1", &[&id, &reason]).await?;
         Ok(())
     }
 
@@ -542,7 +550,7 @@ impl Db {
     }
 }
 
-const COMMUNITY_COLS: &str = "community_id, membership, status, approval_code, requested_by, approved_by, space_room_id, management_room, mode, bridged_role";
+const COMMUNITY_COLS: &str = "community_id, membership, status, approval_code, requested_by, approved_by, space_room_id, management_room, mode, bridged_role, status_reason";
 const MESSAGE_COLS: &str = "room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at";
 const REACTION_COLS: &str = "room_id, event_id, community_id, rumor_id, target_rumor_id, author, key, origin";
 
@@ -559,6 +567,7 @@ impl From<&Row> for CommunityRow {
             management_room: r.get(7),
             mode: r.get(8),
             bridged_role: r.get(9),
+            status_reason: r.get(10),
         }
     }
 }

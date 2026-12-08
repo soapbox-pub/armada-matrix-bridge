@@ -250,9 +250,11 @@ The workspace has three crates.
     restores its own Join if it was lost, catches up on chat from its cursor,
     and reconciles the space with the fold.
   - **Rotations:** it follows Refoundings and private-channel rekeys as a
-    member, adopting new keys when its blob is in a rotation, converging on a
-    lower sibling root, and stopping only when a rotation that carries blobs
-    leaves it out. Private channel keys sent by Direct Invite or on a
+    member, adopting new keys when its blob is in a rotation and converging on
+    a lower sibling root. When a rotation that carries blobs leaves it out, it
+    pauses: no chat crosses either way, but it keeps following the community,
+    and resumes when a later rotation or an Armada member's Direct Invite
+    takes it back in. Private channel keys sent by Direct Invite or on a
     channel's access plane are taken only where the fold stands behind them,
     and a channel made private is followed before its key arrives.
   - **Judging:** it relays only what Armada shows: no posts from a Timeout, a
@@ -294,8 +296,6 @@ bun tools/vectors/gen.ts > crates/concord/tests/vectors/armada.json   # run from
 - **Role mentions** arrive as plain `@Role` text and don't ping on Matrix.
 - **Deleting its own wraps** when a channel is deleted (a SHOULD in CORD-03 §2)
   isn't done.
-- **A Refounding that leaves the bridge out** revokes it; a later one that
-  takes it back in needs a fresh invite.
 
 ## License
 

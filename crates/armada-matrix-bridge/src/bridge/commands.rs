@@ -109,7 +109,32 @@ async fn access(b: &Bridge, cid: &str, who: &Who) -> Access {
 }
 
 async fn status(b: &Bridge, cid: &str) -> String {
-    b.ask(cid, |tx| Msg::Command(Command::Status, tx)).await.unwrap_or_default()
+    if let Some(s) = b.ask(cid, |tx| Msg::Command(Command::Status, tx)).await {
+        return s;
+    }
+    // A revoked community's actor doesn't start again; its row still says why.
+    match b.db.community(cid).await {
+        Ok(Some(row)) if row.status == "revoked" => {
+            let name = b.db.open_membership(&row).map(|m| m.name).unwrap_or_default();
+            let mut s = format!("**{name}** ({}…) — revoked", &cid[..12.min(cid.len())]);
+            if let Some(why) = row.status_reason {
+                s.push_str(&format!(": {why}"));
+            }
+            s
+        }
+        _ => String::new(),
+    }
+}
+
+/// Every community running, and those revoked before this start.
+async fn known(b: &Bridge) -> Vec<String> {
+    let mut ids: Vec<String> = b.handles().await.into_iter().map(|h| h.id).collect();
+    for row in b.db.communities().await.unwrap_or_default() {
+        if row.status == "revoked" && !ids.contains(&row.community_id) {
+            ids.push(row.community_id);
+        }
+    }
+    ids
 }
 
 /// The first community matching `query` (id or name prefix) that `who`
@@ -120,9 +145,9 @@ async fn find(b: &Bridge, who: &Who, query: &str, need: Access) -> Option<String
         return None;
     }
     let mut matches = vec![];
-    for h in b.handles().await {
-        if h.id.starts_with(&query) || status(b, &h.id).await.to_lowercase().starts_with(&format!("**{query}")) {
-            matches.push(h.id);
+    for id in known(b).await {
+        if id.starts_with(&query) || status(b, &id).await.to_lowercase().starts_with(&format!("**{query}")) {
+            matches.push(id);
         }
     }
     for cid in matches {
@@ -154,13 +179,13 @@ async fn run(b: &Arc<Bridge>, who: &Who, room: Option<&str>, text: &str) -> Stri
         ("help" | "", _, _) => help(b),
         ("list", _, _) => {
             let mut lines = vec![];
-            for h in b.handles().await {
-                if access(b, &h.id, who).await < Access::Member {
+            for id in known(b).await {
+                if access(b, &id, who).await < Access::Member {
                     continue;
                 }
-                let mut line = format!("- {}", status(b, &h.id).await);
+                let mut line = format!("- {}", status(b, &id).await);
                 if let Who::Operator = who
-                    && let Ok(Some(row)) = b.db.community(&h.id).await
+                    && let Ok(Some(row)) = b.db.community(&id).await
                 {
                     line.push_str(&format!(" [requested by {}]", row.requested_by));
                 }
@@ -189,7 +214,7 @@ async fn run(b: &Arc<Bridge>, who: &Who, room: Option<&str>, text: &str) -> Stri
                     Who::Operator => "The bridge operator".to_owned(),
                     Who::Matrix(mxid) => mxid.clone(),
                 };
-                b.ask(&cid, |tx| Msg::Command(Command::Unbridge { by }, tx)).await.unwrap_or_default()
+                b.ask(&cid, |tx| Msg::Command(Command::Unbridge { by }, tx)).await.unwrap_or_else(|| "It isn't bridged any more.".into())
             }
             None => no_such(),
         },
@@ -199,7 +224,9 @@ async fn run(b: &Arc<Bridge>, who: &Who, room: Option<&str>, text: &str) -> Stri
                 return "Usage: `invite <community> <@user:server>`".into();
             }
             match find(b, who, query, Access::Member).await {
-                Some(cid) => b.ask(&cid, |tx| Msg::Command(Command::Invite { mxid: mxid.to_owned() }, tx)).await.unwrap_or_default(),
+                Some(cid) => {
+                    b.ask(&cid, |tx| Msg::Command(Command::Invite { mxid: mxid.to_owned() }, tx)).await.unwrap_or_else(|| "It isn't bridged any more.".into())
+                }
                 None => no_such(),
             }
         }

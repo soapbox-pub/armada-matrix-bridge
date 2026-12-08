@@ -47,6 +47,9 @@ pub fn sub_id(cid: &str, plane: PlaneSub) -> String {
 
 pub const SUB_PREFIX: usize = 32;
 
+/// How a bridge a rotation left out comes back.
+const RESUMES: &str = "It resumes if a later rotation takes it back in, or when an Armada member invites the bridge again.";
+
 
 /// Every address a Channel's posts arrive at: its read streams and, in a
 /// restricted Channel, its writer addresses (CORD-03 §1).
@@ -139,6 +142,8 @@ pub struct Community {
     pub id_bytes: Bytes32,
     pub m: Membership,
     pub status: Status,
+    /// Why it was revoked, as told to Matrix.
+    pub revoked_reason: Option<String>,
     pub approval_code: Option<String>,
     pub requested_by: String,
     pub approved_by: Option<String>,
@@ -407,6 +412,10 @@ impl Community {
     /// Publish the bot's Join if the Guestbook holds no state of its own, dated
     /// by the plane so two instances restoring it write one rumor.
     async fn restore_bot_join(&mut self) {
+        // The Guestbook it holds is one the Community has left.
+        if self.m.excluded_at.is_some() {
+            return;
+        }
         let me = self.b.bot_hex();
         let Some(ms) = self.join_to_restore(&me) else { return };
         let rumor = concord::guestbook::join(&me, ms, None);
@@ -531,6 +540,10 @@ impl Community {
         want.push((PlaneSub::Live, current.clone(), vec![live]));
 
         self.b.pool.register_auth_keys(&relays, auth);
+        // Left out by a rotation, it reads no chat until taken back in.
+        if self.m.excluded_at.is_some() {
+            want.retain(|(plane, _, _)| !matches!(plane, PlaneSub::Chat | PlaneSub::Live));
+        }
         for (plane, mut pks, filters) in want {
             pks.sort();
             pks.push(relays.join(","));
@@ -549,7 +562,7 @@ impl Community {
     async fn catch_up(&mut self) {
         let Some(since) = self.chat_since() else { return };
         let authors: Vec<PublicKey> = self.routes.keys().filter_map(|pk| PublicKey::from_hex(pk).ok()).collect();
-        if authors.is_empty() || self.status != Status::Active {
+        if authors.is_empty() || self.status != Status::Active || self.m.excluded_at.is_some() {
             return;
         }
         let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(authors).since(Timestamp::from(since));
@@ -774,6 +787,7 @@ impl Community {
     /// its next rotation address fetched, so a run of Refoundings is followed
     /// to its end.
     async fn try_rekeys(&mut self) {
+        let left_out = self.m.excluded_at;
         for _ in 0..16 {
             let Ok(wraps) = self.b.db.wraps(&self.id, "rekey").await else { return };
             let next = self.m.next_base_rekey_address();
@@ -801,17 +815,15 @@ impl Community {
             }
             if !base_parsed.is_empty() && !self.dissolved {
                 let rotations = concord::rekey::group_rotations(base_parsed);
+                let was = self.m.excluded_at;
                 match self.m.apply_base_rotations(&rotations, &self.folded, &self.b.bot) {
                     RekeyOutcome::AdoptedRoot(epoch) => {
                         tracing::info!(community = %self.id, epoch, "adopted a Refounding");
                         root_moved = true;
                     }
-                    RekeyOutcome::Excluded(epoch) => {
-                        tracing::warn!(community = %self.id, epoch, "a Refounding excluded the bridge");
-                        self.save().await;
-                        self.revoke("A key rotation on Armada removed the bridge from this community.").await;
-                        return;
-                    }
+                    // Kept, and the root it holds retired, but no move: the
+                    // loop goes on to the Channel rotations riding it.
+                    RekeyOutcome::Excluded(epoch) => changed |= was != Some(epoch),
                     RekeyOutcome::Nothing => {}
                 }
             }
@@ -834,6 +846,11 @@ impl Community {
             } else {
                 self.refresh_access(false).await;
             }
+        }
+        match (left_out, self.m.excluded_at) {
+            (None, Some(epoch)) => self.on_excluded(epoch).await,
+            (Some(_), None) => self.resume().await,
+            _ => {}
         }
         self.subscribe();
     }
@@ -891,6 +908,10 @@ impl Community {
     }
 
     async fn on_direct_invite(&mut self, invite: DirectInvite) {
+        if self.m.excluded_at.is_some_and(|x| invite.bundle.root_epoch >= x) {
+            self.rejoin(&invite).await;
+            return;
+        }
         // Who sealed it, and whether the fold stands behind each key, before
         // what it says: our npub is public and the community's id rides in every
         // invite, so anyone can seal us a bundle naming a real channel at a
@@ -930,7 +951,10 @@ impl Community {
             return;
         }
         self.status = Status::Revoked;
-        let _ = self.b.db.set_status(&self.id, "revoked", None).await;
+        self.revoked_reason = Some(why.to_owned());
+        if let Err(e) = self.b.db.revoke(&self.id, why).await {
+            tracing::warn!(community = %self.id, error = %e, "could not record the revoke");
+        }
         if self.linked {
             let channels: Vec<String> = self.portals.keys().cloned().collect();
             for channel in channels {
@@ -958,11 +982,21 @@ impl Community {
             .map(|c| format!("#{}", c.name))
             .collect();
         let mut s = format!("**{}** ({}…) — {}", self.name(), &self.id[..12], self.status.as_str());
+        if self.status == Status::Revoked {
+            if let Some(why) = &self.revoked_reason {
+                s.push_str(&format!(": {why}"));
+            }
+            return s;
+        }
+        if self.m.excluded_at.is_some() {
+            s.push_str(&format!(", paused: a key rotation on Armada left the bridge out. {RESUMES}"));
+            return s;
+        }
         if self.linked {
-            match self.status {
-                Status::Revoked => {}
-                _ if bridged.is_empty() => s.push_str(&format!(", no channels linked yet. {}", super::commands::LINK_HOWTO)),
-                _ => s.push_str(&format!(", linked to Matrix: {}", bridged.join(", "))),
+            if bridged.is_empty() {
+                s.push_str(&format!(", no channels linked yet. {}", super::commands::LINK_HOWTO));
+            } else {
+                s.push_str(&format!(", linked to Matrix: {}", bridged.join(", ")));
             }
             return s;
         }
@@ -981,6 +1015,75 @@ impl Community {
             Status::Revoked => {}
         }
         s
+    }
+
+    /// A rotation left the bridge out (CORD-06 §2): what it holds reaches
+    /// nobody now, so chat stops both ways, but it keeps following the
+    /// Community, since a later rotation or a Direct Invite can take it back.
+    async fn on_excluded(&mut self, epoch: u64) {
+        tracing::warn!(community = %self.id, epoch, "a Refounding left the bridge out");
+        for plane in [PlaneSub::Chat, PlaneSub::Live] {
+            self.b.pool.unsubscribe(&sub_id(&self.id, plane));
+            self.subscribed.remove(&plane);
+        }
+        self.tell_matrix(&format!("A key rotation on Armada left the bridge out of this community, so nothing is bridged. {RESUMES}")).await;
+    }
+
+    /// Say `text` in every portal and the management room.
+    async fn tell_matrix(&self, text: &str) {
+        for portal in self.portals.values() {
+            self.b.notice(&portal.room_id, text).await;
+        }
+        if let Some(room) = &self.management_room {
+            self.b.notice(room, &format!("**{}**: {text}", self.name())).await;
+        }
+    }
+
+    /// A Direct Invite after a rotation left the bridge out takes it back in,
+    /// as Armada re-includes a member on an accepted invite, vetted as any
+    /// join is: the root authenticated, no ban, not dissolved (CORD-05 §1).
+    async fn rejoin(&mut self, invite: &DirectInvite) {
+        let (fresh, wraps) = match vet_join(&self.b, &invite.bundle, Some(&invite.inviter)).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(community = %self.id, inviter = %invite.inviter, error = %format!("{e:#}"), "could not rejoin on a Direct Invite");
+                return;
+            }
+        };
+        if !self.m.rejoin(&fresh) {
+            return;
+        }
+        tracing::info!(community = %self.id, epoch = self.m.root_epoch, inviter = %invite.inviter, "a Direct Invite took the bridge back in");
+        for w in &wraps {
+            let _ = self.b.db.store_wrap(&self.id, "control", w).await;
+        }
+        self.save().await;
+        self.refold();
+        self.reread_whole().await;
+        // A Join at the new epoch, attributed to the inviter (CORD-05 §6).
+        let label = invite.bundle.label.as_deref().unwrap_or("");
+        let join = concord::guestbook::join(&self.b.bot_hex(), now_ms(), Some((invite.inviter.as_str(), label)));
+        match self.publish(&join, Plane::Guestbook, &self.m.current_guestbook_stream(), &self.b.bot, WrapOptions::default()).await {
+            Ok(wrap) => self.on_own_guestbook(&wrap).await,
+            Err(e) => tracing::warn!(community = %self.id, error = %format!("{e:#}"), "could not publish the bridge's Join; retrying later"),
+        }
+        self.fetch_rotations().await;
+        self.try_rekeys().await;
+        if self.m.excluded_at.is_none() {
+            self.resume().await;
+        }
+    }
+
+    /// Back in after being left out: say so, and bridge what was missed.
+    async fn resume(&mut self) {
+        self.tell_matrix("The bridge is back in this community on Armada, and bridging resumes.").await;
+        self.subscribe();
+        self.catch_up().await;
+        if self.status == Status::Active
+            && let Err(e) = super::portals::reconcile(self).await
+        {
+            tracing::warn!(community = %self.id, error = %format!("{e:#}"), "reconcile failed");
+        }
     }
 
     async fn command(&mut self, cmd: Command) -> String {
@@ -1044,7 +1147,7 @@ impl Community {
                     }
                 }
                 Msg::Typing { room, user } => {
-                    if self.status == Status::Active {
+                    if self.status == Status::Active && self.m.excluded_at.is_none() {
                         super::to_armada::typing(&mut self, &room, &user).await
                     } else {
                         Ok(())
@@ -1119,6 +1222,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         id: m.community_id.clone(),
         m,
         status: Status::parse(&row.status),
+        revoked_reason: row.status_reason.clone(),
         approval_code: row.approval_code.clone(),
         requested_by: row.requested_by.clone(),
         approved_by: row.approved_by.clone(),
