@@ -929,8 +929,9 @@ impl Membership {
                 if addressed || held.is_none() {
                     continue;
                 }
+                // A rotation carrying no blob removes nobody (CORD-06 §2).
                 if sets.iter().filter(|s| s.new_epoch == epoch).any(|s| {
-                    s.published_ms() >= self.joined_at_ms && folded.roster.outranks_member(&s.rotator, &folded.owner, &me_hex)
+                    s.has_blobs() && s.published_ms() >= self.joined_at_ms && folded.roster.outranks_member(&s.rotator, &folded.owner, &me_hex)
                 }) {
                     excluded_at = Some(epoch);
                 }
@@ -1205,6 +1206,33 @@ mod rotation_tests {
         assert!(m.apply_channel_rotations(&rotate(&[6; 32]), &f, &me).is_empty());
         assert_eq!(m.apply_channel_rotations(&rotate(&key), &f, &me), vec![(chan_hex.clone(), Some(1))]);
         assert_eq!(m.private_channels[0].key, to_hex(&key));
+    }
+
+    #[test]
+    fn a_channel_rotation_carrying_no_blob_cuts_nobody() {
+        let (mut m, owner, me, f) = world();
+        let chan_hex = "c8".repeat(32);
+        let chan = b32(&chan_hex);
+        let held = [4u8; 32];
+        m.private_channels.push(PrivateChannelKey { id: chan_hex.clone(), key: to_hex(&held), epoch: 1, name: String::new(), priors: vec![] });
+        let root = m.root_key();
+        let address: StreamKey = (&channel_rekey_group_key(&root, &chan, 2)).into();
+        let read = |r: &crate::rumor::Rumor| parse_rekey(&open_plane_wrap(&seal_and_wrap(r, Plane::Rekey, &address, &owner, WrapOptions::default()).unwrap(), &address, Plane::Rekey).unwrap()).unwrap();
+        let tags = vec![
+            vec!["scope".to_string(), chan_hex.clone()],
+            vec!["newepoch".into(), "2".into()],
+            vec!["prevepoch".into(), "1".into()],
+            vec!["prevcommit".into(), to_hex(&epoch_key_commitment(1, &held))],
+            vec!["chunk".into(), "1".into(), "1".into()],
+        ];
+        let blobless = crate::rumor::Rumor::new(crate::kinds::REKEY, "[]", tags, &owner.public_key().to_hex(), Some(10_000), None);
+        assert!(m.apply_channel_rotations(&group_rotations(vec![read(&blobless)]), &f, &me).is_empty());
+        assert_eq!(m.private_channels.len(), 1, "no blob, no cut");
+        // Left out of one carrying blobs (the owner's own), it is cut.
+        let rumors = rekey::build_channel_rotation(&owner, &chan, 2, 1, &held, &[9; 32], &[], 10_000, None).unwrap();
+        let rotation = group_rotations(rumors.iter().map(read).collect());
+        assert_eq!(m.apply_channel_rotations(&rotation, &f, &me), vec![(chan_hex, None)]);
+        assert!(m.private_channels.is_empty());
     }
 
     #[test]
