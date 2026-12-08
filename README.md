@@ -42,6 +42,7 @@ Either way:
 | Armada | Matrix |
 |---|---|
 | Message (kind 9), markdown, `nostr:` mentions | `m.text` with HTML and pills |
+| Role mention (`@Role` and a `role` tag) | `@Role` text that pings the Matrix users holding the Role; `@Role` written on Matrix pings it on Armada where its writer may |
 | Inline reply (NIP-C7 `q`) | Reply |
 | Thread reply (kind 1111) | Thread |
 | Attachment (NIP-92 `imeta`, client-encrypted) | `m.image` / `m.video` / `m.audio` / `m.file` (encrypted in encrypted rooms) |
@@ -293,7 +294,6 @@ bun tools/vectors/gen.ts > crates/concord/tests/vectors/armada.json   # run from
 - **Double puppeting:** Matrix users posting under their own existing Armada
   key, instead of a derived one.
 - **NIP-29 / Buzz:** relay-hosted groups aren't supported, only Concord.
-- **Role mentions** arrive as plain `@Role` text and don't ping on Matrix.
 - **Deleting its own wraps** when a channel is deleted (a SHOULD in CORD-03 §2)
   isn't done.
 

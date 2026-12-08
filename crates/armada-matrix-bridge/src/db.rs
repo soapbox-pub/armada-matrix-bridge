@@ -435,6 +435,11 @@ impl Db {
         Ok(self.one("SELECT mxid FROM puppets WHERE pubkey = $1", &[&pubkey]).await?.map(|r| r.get(0)))
     }
 
+    /// The Matrix users behind whichever of `pubkeys` are puppets.
+    pub async fn puppet_mxids(&self, pubkeys: &[String]) -> Result<Vec<String>> {
+        Ok(self.all("SELECT mxid FROM puppets WHERE pubkey = ANY($1)", &[&pubkeys]).await?.iter().map(|r| r.get(0)).collect())
+    }
+
     pub async fn upsert_puppet(&self, pubkey: &str, mxid: &str) -> Result<()> {
         self.exec("INSERT INTO puppets (pubkey, mxid) VALUES ($1, $2) ON CONFLICT DO NOTHING", &[&pubkey, &mxid]).await?;
         Ok(())

@@ -343,7 +343,10 @@ async fn message(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Resu
     let mut parts: Vec<Value> = vec![];
     if !text.is_empty() {
         let pills = pills(c, &text).await;
-        let (body, html, mentioned) = format::armada_to_matrix(&text, &|pk| pills.get(pk).map(|p| Pill { mxid: p.mxid.clone(), name: p.name.clone() }));
+        let (body, html, mut mentioned) = format::armada_to_matrix(&text, &|pk| pills.get(pk).map(|p| Pill { mxid: p.mxid.clone(), name: p.name.clone() }));
+        mentioned.extend(role_pings(c, opened).await);
+        mentioned.sort();
+        mentioned.dedup();
         let mut html = html;
         let emoji = custom_emoji(c, rumor).await;
         if !emoji.is_empty() {
@@ -398,6 +401,18 @@ async fn message(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Resu
             .await?;
     }
     Ok(())
+}
+
+/// The Matrix users a message's Role mentions ping (CORD-04 §8): those whose
+/// puppets hold a Role it pings. The mention itself stays `@Role` text.
+async fn role_pings(c: &Community, opened: &Opened) -> Vec<String> {
+    let roles = concord::mentions::pinged_roles(&c.folded, opened.author(), &opened.rumor.content, &opened.rumor.tags);
+    let holders: Vec<String> =
+        roles.iter().flat_map(|r| concord::mentions::holders(&c.folded, &r.role_id)).filter(|pk| *pk != opened.author()).map(str::to_owned).collect();
+    if holders.is_empty() {
+        return vec![];
+    }
+    c.b.db.puppet_mxids(&holders).await.unwrap_or_default()
 }
 
 pub fn reaction_key(content: &str) -> String {

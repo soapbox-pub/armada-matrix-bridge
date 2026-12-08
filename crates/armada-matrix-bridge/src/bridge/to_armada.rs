@@ -208,6 +208,14 @@ async fn message(c: &mut Community, portal: &PortalRow, sender: &str, event: &Va
     }
 
     let mut extra: Vec<Vec<String>> = mentioned.iter().map(|pk| vec!["p".to_string(), pk.to_hex()]).collect();
+    // `@Role` pings the Role on Armada where its author may ping it (CORD-03 §3).
+    extra.extend(
+        concord::mentions::pingable_roles(&c.folded, &author)
+            .into_iter()
+            .filter(|r| format::names_role(&text, &r.name))
+            .take(concord::mentions::MAX_ROLE_MENTIONS)
+            .map(|r| vec!["role".to_string(), r.role_id.clone()]),
+    );
     extra.extend(emoji);
     extra.push(proxy_tag(c, room, event_id));
 

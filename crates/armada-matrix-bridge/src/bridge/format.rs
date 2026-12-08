@@ -112,6 +112,21 @@ pub fn matrix_to_armada(body: &str, html: Option<&str>, is_reply: bool, resolve:
     (text.trim().to_owned(), mentioned)
 }
 
+/// Whether `text` names a Role as `@name` standing alone: not inside a word,
+/// and not the start of a longer name (`@Mod` in `@Moderators` names nothing).
+/// Armada's composer tags the Roles picked from its list; plain text is all a
+/// Matrix message has, so this is what picking one looks like.
+pub fn names_role(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let needle = format!("@{name}");
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(&needle).any(|(i, _)| {
+        text[..i].chars().next_back().is_none_or(|c| !word(c)) && text[i + needle.len()..].chars().next().is_none_or(|c| !word(c))
+    })
+}
+
 /// A NIP-30 shortcode from a Matrix one (`:party_parrot:` or `party parrot`):
 /// letters, digits, `_` and `-` only.
 pub fn shortcode(s: &str) -> String {
@@ -240,5 +255,15 @@ mod tests {
         assert_eq!(text, format!("hey nostr:{NPUB} *yes*"));
         assert_eq!(mentioned, [pk]);
         assert_eq!(strip_reply_fallback("> <@a:b> old\n> more\n\nnew"), "new");
+    }
+
+    #[test]
+    fn a_role_is_named_only_standing_alone() {
+        assert!(names_role("@Mods help", "Mods"));
+        assert!(names_role("ping @Core Team, please", "Core Team"));
+        assert!(names_role("(@Mods)", "Mods"));
+        assert!(!names_role("@Moderators", "Mod"), "the start of a longer name");
+        assert!(!names_role("mail@Mods", "Mods"), "inside a word");
+        assert!(!names_role("@", ""));
     }
 }
