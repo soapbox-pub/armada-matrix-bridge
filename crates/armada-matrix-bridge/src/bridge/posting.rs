@@ -105,14 +105,17 @@ impl Community {
     }
 
     /// One access-plane wrap arrived live. True when it handed the bot a
-    /// Private Channel key, so the caller refolds and resubscribes.
+    /// Private Channel key or a past epoch of one, so the caller refolds and
+    /// resubscribes.
     pub fn on_access_wrap(&mut self, wrap: &Event) -> bool {
         let Some(channel) = self.access.planes.get(&wrap.pubkey.to_hex()).cloned() else { return false };
         let Some(id) = concord::hex32(&channel) else { return false };
         let key: StreamKey = (&self.m.access_plane(&id)).into();
         let Some(d) = open_plane_wrap(wrap, &key, Plane::Rekey).ok().and_then(|o| parse_delivery(&o)) else { return false };
         self.access.deliveries.entry(channel).or_default().push(d);
-        self.take_access_keys()
+        // History rides behind the key, and is taken only for a Channel held.
+        let keys = self.take_access_keys();
+        self.take_history_views() || keys
     }
 
     /// Take the Private Channel keys the ranked Roster hands the bot on the
@@ -145,6 +148,25 @@ impl Community {
             }
         }
         learned
+    }
+
+    /// Take the read-only history the access planes hand the bot for the
+    /// Private Channels it holds and may read the history of (CORD-03 §5):
+    /// past epochs' addresses and conversation keys, from a deliverer the fold
+    /// lets view the Channel. Without Read Message History nobody owes it any.
+    pub fn take_history_views(&mut self) -> bool {
+        if !self.folded.ranked {
+            return false;
+        }
+        let me = self.b.bot_hex();
+        let mut taken = 0;
+        for (channel, list) in &self.access.deliveries {
+            let private = self.folded.channels.get(channel).is_some_and(|c| c.private && !c.deleted);
+            if private && self.folded.channel_permissions(&me, channel) & perm::READ_MESSAGE_HISTORY != 0 {
+                taken += self.m.adopt_history(channel, list, &self.folded, &self.b.bot);
+            }
+        }
+        taken > 0
     }
 
     /// The live writer key `author` may make a write of `kind` with in this

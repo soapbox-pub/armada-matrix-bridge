@@ -256,7 +256,9 @@ The workspace has three crates.
     and resumes when a later rotation or an Armada member's Direct Invite
     takes it back in. Private channel keys sent by Direct Invite or on a
     channel's access plane are taken only where the fold stands behind them,
-    and a channel made private is followed before its key arrives.
+    and a channel made private is followed before its key arrives. Where it
+    may read a private channel's history, the earlier epochs a member hands
+    it read-only (CORD-03 §5) are read too.
   - **Judging:** it relays only what Armada shows: no posts from a Timeout, a
     pause, a departed writer, or a read-only channel's non-writers, and no
     reaction from someone without Add Reactions. What doesn't stand yet waits
@@ -291,8 +293,6 @@ bun tools/vectors/gen.ts > crates/concord/tests/vectors/armada.json   # run from
 - **Double puppeting:** Matrix users posting under their own existing Armada
   key, instead of a derived one.
 - **NIP-29 / Buzz:** relay-hosted groups aren't supported, only Concord.
-- **Read-only channel history by delivery** (CORD-03 §5) isn't taken; history
-  a channel's metadata publishes is.
 - **Role mentions** arrive as plain `@Role` text and don't ping on Matrix.
 - **Deleting its own wraps** when a channel is deleted (a SHOULD in CORD-03 §2)
   isn't done.

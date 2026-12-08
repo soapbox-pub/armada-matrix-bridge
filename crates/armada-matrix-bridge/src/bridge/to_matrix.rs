@@ -25,13 +25,17 @@ use crate::matrix::As;
 fn open_chat(c: &Community, channel: &ChannelView, event: &Event) -> Option<Opened> {
     let opened = if let Some(stream) = channel.streams.iter().find(|s| s.key.pubkey() == event.pubkey) {
         finish_chat(event, &(&stream.key).into(), channel, stream.epoch, stream.retired_at, None)?
+    } else if let Some(view) = channel.views.iter().find(|v| v.pk == event.pubkey) {
+        finish_chat(event, &view.stream(), channel, view.epoch, None, None)?
     } else {
         // A writer address signs its wraps with the writer key but encrypts
-        // under the Channel's READ key (CORD-03 §1), so it is tried under every one.
+        // under the Channel's READ key (CORD-03 §1), so it is tried under every
+        // one, those of past epochs held read-only included.
         let writer = channel.writers.iter().find(|w| w.pk == event.pubkey)?;
-        channel.streams.iter().find_map(|stream| {
-            let key = StreamKey { pk: writer.pk, conv_key: stream.key.conv_key, sk: None, restricted: false };
-            finish_chat(event, &key, channel, stream.epoch, stream.retired_at, Some(writer.epoch))
+        let mut reads = channel.streams.iter().map(|s| (s.key.conv_key, s.epoch, s.retired_at)).chain(channel.views.iter().map(|v| (v.conv_key, v.epoch, None)));
+        reads.find_map(|(conv_key, epoch, retired_at)| {
+            let key = StreamKey { pk: writer.pk, conv_key, sk: None, restricted: false };
+            finish_chat(event, &key, channel, epoch, retired_at, Some(writer.epoch))
         })?
     };
     if chat::is_expired(&opened.rumor, now_ms() / 1000) || c.folded.banned.contains(opened.author()) {

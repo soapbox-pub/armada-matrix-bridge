@@ -339,6 +339,7 @@ mod tests {
             rank: rank.map(str::to_owned),
             view: view.map(str::to_owned),
             streams: vec![],
+            views: vec![],
             writers: vec![],
             public_until: None,
         }

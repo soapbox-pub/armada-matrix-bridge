@@ -51,10 +51,11 @@ pub const SUB_PREFIX: usize = 32;
 const RESUMES: &str = "It resumes if a later rotation takes it back in, or when an Armada member invites the bridge again.";
 
 
-/// Every address a Channel's posts arrive at: its read streams and, in a
-/// restricted Channel, its writer addresses (CORD-03 §1).
+/// Every address a Channel's posts arrive at: its read streams, the past
+/// epochs it holds read-only (CORD-03 §5) and, in a restricted Channel, its
+/// writer addresses (CORD-03 §1).
 pub fn chat_addresses(channel: &ChannelView) -> Vec<PublicKey> {
-    channel.streams.iter().map(|s| s.key.pubkey()).chain(channel.writers.iter().map(|w| w.pk)).collect()
+    channel.streams.iter().map(|s| s.key.pubkey()).chain(channel.views.iter().map(|v| v.pk)).chain(channel.writers.iter().map(|w| w.pk)).collect()
 }
 
 impl PlaneSub {
@@ -306,16 +307,20 @@ impl Community {
 
     /// Re-read the stored access planes when the set of planes moved (a new
     /// Channel, a Refounding), or `force`, and take any Private Channel key
-    /// they hand the bot.
+    /// they hand the bot; and the past epochs they hand it read-only, which
+    /// the fold may have just let it read.
     async fn refresh_access(&mut self, force: bool) {
         let planes = super::posting::access_planes(self);
         let moved = planes.len() != self.access.planes.len() || planes.keys().any(|k| !self.access.planes.contains_key(k));
-        if !(force || moved) {
-            return;
-        }
-        self.reparse_access().await;
-        if self.take_access_keys() {
-            tracing::info!(community = %self.id, "took private channel keys from access deliveries");
+        let keys = if force || moved {
+            self.reparse_access().await;
+            self.take_access_keys()
+        } else {
+            false
+        };
+        let views = self.take_history_views();
+        if keys || views {
+            tracing::info!(community = %self.id, keys, views, "took private channel keys or history from access deliveries");
             self.save().await;
             self.refold();
         }
@@ -1202,7 +1207,7 @@ impl Community {
             PlaneSub::Live => super::to_matrix::live(self, event).await,
             PlaneSub::Access => {
                 if self.b.db.store_wrap(&self.id, "access", &event).await? && self.on_access_wrap(&event) {
-                    tracing::info!(community = %self.id, "took a private channel key from an access delivery");
+                    tracing::info!(community = %self.id, "took a private channel key or its history from an access delivery");
                     self.save().await;
                     self.refold();
                     self.subscribe();
