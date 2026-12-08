@@ -20,6 +20,7 @@ pub mod invite;
 pub mod judge;
 pub mod kinds;
 pub mod media;
+pub mod mentions;
 pub mod nip44;
 pub mod rank;
 pub mod rekey;
