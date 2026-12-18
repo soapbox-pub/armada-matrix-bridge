@@ -171,7 +171,11 @@ pub async fn picture_mxc(b: &Bridge, picture: &Picture) -> Result<String> {
     if !picture.mime.starts_with("image/") {
         bail!("a picture that isn't an image");
     }
-    tokio::time::timeout(PICTURE_BUDGET, copy_picture(b, picture)).await.map_err(|_| anyhow!("copying a picture took too long"))?
+    // The budget is for the sources the member names; the upload is to our own homeserver.
+    let image = tokio::time::timeout(PICTURE_BUDGET, fetch_picture(picture)).await.map_err(|_| anyhow!("fetching a picture took too long"))??;
+    let mxc = b.mx.upload(As::BOT, image, &picture.mime, None).await?;
+    b.pictures.lock().unwrap_or_else(|e| e.into_inner()).put(picture.ox.clone(), mxc.clone());
+    Ok(mxc)
 }
 
 /// A picture already in the media repository.
@@ -185,19 +189,15 @@ pub fn picture_cached(b: &Bridge, picture: &Picture) -> Option<String> {
 const PICTURE_SOURCES: usize = 3;
 const PICTURE_BUDGET: Duration = Duration::from_secs(15);
 
-async fn copy_picture(b: &Bridge, picture: &Picture) -> Result<String> {
+/// The picture, decrypted and matched, from the first of its sources to serve it.
+async fn fetch_picture(picture: &Picture) -> Result<Vec<u8>> {
     let mut failed = anyhow!("no source");
     for source in picture.sources().take(PICTURE_SOURCES) {
-        let image = match net::safe_fetch(source, guestbook::PICTURE_MAX_BYTES as u64, PICTURE_BUDGET).await.map(|f| f.body) {
-            Ok(blob) => picture.open(&blob).ok_or_else(|| anyhow!("{source}: not the picture")),
-            Err(e) => Err(e),
-        };
-        match image {
-            Ok(image) => {
-                let mxc = b.mx.upload(As::BOT, image, &picture.mime, None).await?;
-                b.pictures.lock().unwrap_or_else(|e| e.into_inner()).put(picture.ox.clone(), mxc.clone());
-                return Ok(mxc);
-            }
+        match net::safe_fetch(source, guestbook::PICTURE_MAX_BYTES as u64, PICTURE_BUDGET).await {
+            Ok(fetched) => match picture.open(&fetched.body) {
+                Some(image) => return Ok(image),
+                None => failed = anyhow!("{source}: not the picture"),
+            },
             Err(e) => failed = e,
         }
     }

@@ -109,7 +109,7 @@ pub enum Msg {
     /// Read the Control Plane again for what a held key waits on.
     ResweepControl,
     /// A member's picture copied again in the background, or not.
-    PictureCopied { pk: String, ok: bool },
+    PictureCopied { pk: String, ox: String, ok: bool },
 }
 
 #[derive(Clone)]
@@ -1175,13 +1175,13 @@ impl Community {
             // A member whose picture changed or went is shown afresh by `rename_ghosts`.
             unshown.retain(|pk, u| pictures.get(pk).is_some_and(|p| p.ox == u.ox));
             let now = Instant::now();
-            for (pk, u) in unshown.iter_mut().filter(|(_, u)| !u.copying && u.next <= now) {
-                let picture = pictures[pk].clone();
-                if super::media::picture_cached(b, &picture).is_some() {
+            for (pk, u) in unshown.iter_mut().filter(|(_, u)| !u.copying) {
+                let picture = &pictures[pk];
+                if super::media::picture_cached(b, picture).is_some() {
                     ready.push(pk.clone());
-                } else if copy.len() < PICTURE_RETRIES_PER_TICK {
+                } else if u.next <= now && copy.len() < PICTURE_RETRIES_PER_TICK {
                     u.copying = true;
-                    copy.push((pk.clone(), picture));
+                    copy.push((pk.clone(), picture.clone()));
                 }
             }
         }
@@ -1193,7 +1193,7 @@ impl Community {
             tokio::spawn(async move {
                 let ok = super::media::picture_mxc(&b, &picture).await.is_ok();
                 if let Some(handle) = b.handle(&id).await {
-                    let _ = handle.tx.send(Msg::PictureCopied { pk, ok });
+                    let _ = handle.tx.send(Msg::PictureCopied { pk, ox: picture.ox, ok });
                 }
             });
         }
@@ -1563,10 +1563,13 @@ impl Community {
                     self.on_direct_invite(*invite, wrap).await;
                     Ok(())
                 }
-                Msg::PictureCopied { pk, ok } => {
-                    if ok {
+                Msg::PictureCopied { pk, ox, ok } => {
+                    // Only for the picture it copied: the member may have set another since.
+                    // A statement of its own, so the lock is let go before either branch takes it.
+                    let still = self.unshown().get(&pk).is_some_and(|u| u.ox == ox);
+                    if still && ok {
                         self.show_picture_everywhere(&pk).await;
-                    } else if let Some(ox) = self.unshown().get(&pk).map(|u| u.ox.clone()) {
+                    } else if still {
                         self.note_unshown(&pk, &ox);
                     }
                     Ok(())

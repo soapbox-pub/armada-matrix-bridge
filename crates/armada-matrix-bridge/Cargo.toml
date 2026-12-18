@@ -40,3 +40,8 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+
+[lints.clippy]
+# A lock taken in an `if let` or `match` scrutinee is held through its arms, so
+# taking it again there deadlocks.
+significant_drop_in_scrutinee = "warn"
