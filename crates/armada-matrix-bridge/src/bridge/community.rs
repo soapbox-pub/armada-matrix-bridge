@@ -1378,7 +1378,7 @@ async fn scrub_one(b: &Bridge, cid: &str, relays: &[String], planes: &HashMap<St
         if b.db.upload_used_elsewhere(cid, &row.channel_id, url, &hash).await? {
             continue;
         }
-        if let Err(e) = super::media::delete_blob(b, &author, url).await {
+        if let Err(e) = super::media::delete_blob(&author, url).await {
             tracing::debug!(community = %cid, %url, error = %format!("{e:#}"), "couldn't delete an upload");
         }
     }

@@ -37,7 +37,7 @@ fn power_levels(c: &Community) -> Value {
 
 async fn space_avatar(c: &Community) -> Option<String> {
     let icon = c.folded.metadata.as_ref()?.icon.as_ref()?;
-    let (blob, _) = super::media::fetch(&c.b, &icon.url, 5 * 1024 * 1024).await.ok()?;
+    let (blob, _) = super::media::fetch(&icon.url, 5 * 1024 * 1024).await.ok()?;
     let plain = concord::media::decrypt_pointer(&blob, &icon.key, &icon.nonce)?;
     if !concord::media::sha256_hex(&plain).eq_ignore_ascii_case(&icon.hash) {
         return None;

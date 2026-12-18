@@ -92,8 +92,12 @@ impl Bridge {
             .encryption
             .enabled
             .then(|| crate::matrix::e2ee::Crypto::new(mx.clone(), config.encryption.store_dir.clone(), keys.crypto_passphrase()));
+        // Uploads to the configured Blossom servers only (anything else is fetched
+        // through `crate::net`): a redirect would take the PUT and its body
+        // wherever it pointed.
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("armada-matrix-bridge/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");

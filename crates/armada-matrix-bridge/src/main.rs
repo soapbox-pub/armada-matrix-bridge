@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod keys;
 mod matrix;
+mod net;
 
 use std::path::PathBuf;
 

@@ -1,7 +1,6 @@
 //! Media in both directions: Blossom blobs (client-encrypted, as Armada sends
 //! them) and the Matrix media repository.
 
-use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -10,50 +9,23 @@ use base64::engine::general_purpose::STANDARD;
 use concord::guestbook::{self, Picture};
 use concord::media::{self, Imeta};
 use nostr::prelude::{Keys, Kind, Tag, Timestamp, UnsignedEvent};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{Method, StatusCode};
 
 use super::Bridge;
 use crate::matrix::As;
-use crate::matrix::client::read_capped;
+use crate::net;
 
-/// Refuse URLs that would make the bridge fetch from its own network.
-fn check_url(raw: &str) -> Result<url::Url> {
-    let url = url::Url::parse(raw)?;
-    if !matches!(url.scheme(), "https" | "http") {
-        bail!("unsupported URL scheme");
-    }
-    let host = url.host_str().ok_or_else(|| anyhow!("URL has no host"))?;
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".lan") || host.ends_with(".local") || host.ends_with(".internal") {
-        bail!("refusing a local host");
-    }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        let private = match ip {
-            IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast(),
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
-        };
-        if private {
-            bail!("refusing a private address");
-        }
-    }
-    Ok(url)
-}
-
-/// Fetch a URL, capped at `max` bytes.
-pub async fn fetch(b: &Bridge, raw: &str, max: u64) -> Result<(Vec<u8>, Option<String>)> {
-    let url = check_url(raw)?;
-    let res = b.http.get(url).send().await?;
-    if !res.status().is_success() {
-        bail!("fetch failed: {}", res.status());
-    }
-    if res.content_length().is_some_and(|l| l > max) {
-        bail!("file exceeds {max} bytes");
-    }
-    let mime = res.headers().get("content-type").and_then(|v| v.to_str().ok()).map(|s| s.split(';').next().unwrap_or(s).trim().to_owned());
-    Ok((read_capped(res, max).await?, mime))
+/// Fetch a URL someone else named, capped at `max` bytes, through the outbound
+/// guard: never from the bridge's own network, at any redirect hop.
+pub async fn fetch(raw: &str, max: u64) -> Result<(Vec<u8>, Option<String>)> {
+    let fetched = net::safe_fetch(raw, max, net::DEFAULT_TIMEOUT).await?;
+    Ok((fetched.body, fetched.mime))
 }
 
 /// Copy a public image (an avatar) into the Matrix media repository.
 pub async fn rehost_url(b: &Bridge, url: &str) -> Result<String> {
-    let (bytes, mime) = fetch(b, url, 5 * 1024 * 1024).await?;
+    let (bytes, mime) = fetch(url, 5 * 1024 * 1024).await?;
     let mime = mime.filter(|m| m.starts_with("image/")).ok_or_else(|| anyhow!("not an image"))?;
     b.mx.upload(As::BOT, bytes, &mime, None).await
 }
@@ -71,7 +43,7 @@ pub struct Attachment {
 /// Download (and decrypt, if client-encrypted) an `imeta` attachment, checking
 /// the stored hash so a swapped blob fails closed.
 pub async fn download_imeta(b: &Bridge, imeta: &Imeta) -> Result<Attachment> {
-    let (blob, served_mime) = fetch(b, &imeta.url, b.config.bridge.max_media_bytes).await?;
+    let (blob, served_mime) = fetch(&imeta.url, b.config.bridge.max_media_bytes).await?;
     if let Some(x) = &imeta.x
         && !x.eq_ignore_ascii_case(&media::sha256_hex(&blob))
     {
@@ -119,17 +91,14 @@ pub fn blob_hash(url: &str) -> Option<String> {
 
 /// Delete a blob `keys` uploaded from the server its URL names (BUD-02
 /// `DELETE /<sha256>`). A server that no longer holds it has nothing to delete.
-pub async fn delete_blob(b: &Bridge, keys: &Keys, url: &str) -> Result<()> {
+pub async fn delete_blob(keys: &Keys, url: &str) -> Result<()> {
     let hash = blob_hash(url).ok_or_else(|| anyhow!("not a Blossom URL"))?;
-    let origin = check_url(url)?.origin().ascii_serialization();
-    let res = b
-        .http
-        .delete(format!("{origin}/{hash}"))
-        .header("Authorization", blossom_auth(keys, "delete", &hash)?)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await?;
-    anyhow::ensure!(res.status().is_success() || res.status() == reqwest::StatusCode::NOT_FOUND, "{origin}: {}", res.status());
+    let origin = url::Url::parse(url)?.origin().ascii_serialization();
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, HeaderValue::from_str(&blossom_auth(keys, "delete", &hash)?)?);
+    // The URL is the server's word from an upload, so it goes through the guard.
+    let status = net::safe_request(&format!("{origin}/{hash}"), Method::DELETE, headers, Duration::from_secs(30)).await?;
+    anyhow::ensure!(status.is_success() || status == StatusCode::NOT_FOUND, "{origin}: {status}");
     Ok(())
 }
 
@@ -204,7 +173,7 @@ pub async fn picture_mxc(b: &Bridge, picture: &Picture) -> Result<String> {
     }
     let mut failed = anyhow!("no source");
     for source in picture.sources() {
-        let image = match fetch(b, source, guestbook::PICTURE_MAX_BYTES as u64).await {
+        let image = match fetch(source, guestbook::PICTURE_MAX_BYTES as u64).await {
             Ok((blob, _)) => picture.open(&blob).ok_or_else(|| anyhow!("{source}: not the picture")),
             Err(e) => Err(e),
         };
