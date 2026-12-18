@@ -1,5 +1,6 @@
 //! Ghosts: Armada members as Matrix users. Registered on first use, named and
-//! pictured from their kind 0 profile, and joined to a portal before they speak.
+//! pictured from their kind 0 profile, shown in each portal by their Nickname
+//! and picture in its community, and joined to a portal before they speak.
 
 use std::time::Duration;
 
@@ -100,24 +101,33 @@ pub async fn ready(c: &Community, pk: &PublicKey, room: &str) -> Result<String> 
     let mxid = ensure(&c.b, pk, &c.relays()).await?;
     let joined = c.b.db.is_room_member(room, &mxid).await?;
     ensure_in_room(&c.b, &mxid, room).await?;
-    if !joined && c.nicknames.contains_key(&pk.to_hex()) {
+    let hex = pk.to_hex();
+    if !joined && (c.nicknames.contains_key(&hex) || c.pictures.contains_key(&hex)) {
         show_nickname(c, pk, room).await;
     }
     Ok(mxid)
 }
 
-/// The name a ghost goes by in one room: the member's Nickname in this
-/// community (CORD-04 §10), else their profile name. A ghost is shared by
-/// every community, so a Nickname is set per room, never on the profile.
+/// How a ghost is shown in one room: the member's Nickname and picture in
+/// this community (CORD-04 §10), else their profile's. A ghost is shared by
+/// every community, so these are set per room, never on the profile.
 pub async fn show_nickname(c: &Community, pk: &PublicKey, room: &str) {
     let mxid = c.b.ghost_mxid(pk);
-    let row = c.b.db.ghost(&pk.to_hex()).await.ok().flatten();
-    let name = match c.nicknames.get(&pk.to_hex()) {
+    let hex = pk.to_hex();
+    let row = c.b.db.ghost(&hex).await.ok().flatten();
+    let name = match c.nicknames.get(&hex) {
         Some(nick) => format!("{nick}{}", c.b.config.bridge.ghost_name_suffix),
         None => row.as_ref().and_then(|g| g.displayname.clone()).unwrap_or_else(|| fallback_name(pk)),
     };
+    let picture = match c.pictures.get(&hex) {
+        Some(picture) => super::media::picture_mxc(&c.b, picture)
+            .await
+            .inspect_err(|e| tracing::debug!(%mxid, error = %format!("{e:#}"), "couldn't show a member's community picture"))
+            .ok(),
+        None => None,
+    };
     let mut content = serde_json::json!({ "membership": "join", "displayname": name });
-    if let Some(mxc) = row.and_then(|g| g.avatar_mxc) {
+    if let Some(mxc) = picture.or_else(|| row.and_then(|g| g.avatar_mxc)) {
         content["avatar_url"] = serde_json::json!(mxc);
     }
     if let Err(e) = c.b.mx.set_state(As::user(&mxid), room, "m.room.member", &mxid, &content).await {

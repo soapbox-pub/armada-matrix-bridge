@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use concord::guestbook::Picture;
+use concord::guestbook::{self, Picture};
 use concord::media::{self, Imeta};
 use nostr::prelude::{Keys, Kind, Tag, Timestamp, UnsignedEvent};
 
@@ -190,6 +190,34 @@ pub async fn upload_picture(b: &Bridge, keys: &Keys, image: &[u8], mime: &str) -
     let x = media::sha256_hex(&blob);
     let url = upload_blob(b, keys, blob).await?;
     Ok(Picture::new(&url, mime, &x, &media::sha256_hex(image), &key, &[]))
+}
+
+/// A member's Nickname picture copied into the Matrix media repository:
+/// fetched from where it's served, decrypted, and matched to its `ox`, so a
+/// swapped blob fails closed (CORD-04 §10).
+pub async fn picture_mxc(b: &Bridge, picture: &Picture) -> Result<String> {
+    if let Some(mxc) = b.pictures.lock().unwrap_or_else(|e| e.into_inner()).get(&picture.ox) {
+        return Ok(mxc.clone());
+    }
+    if !picture.mime.starts_with("image/") {
+        bail!("a picture that isn't an image");
+    }
+    let mut failed = anyhow!("no source");
+    for source in picture.sources() {
+        let image = match fetch(b, source, guestbook::PICTURE_MAX_BYTES as u64).await {
+            Ok((blob, _)) => picture.open(&blob).ok_or_else(|| anyhow!("{source}: not the picture")),
+            Err(e) => Err(e),
+        };
+        match image {
+            Ok(image) => {
+                let mxc = b.mx.upload(As::BOT, image, &picture.mime, None).await?;
+                b.pictures.lock().unwrap_or_else(|e| e.into_inner()).put(picture.ox.clone(), mxc.clone());
+                return Ok(mxc);
+            }
+            Err(e) => failed = e,
+        }
+    }
+    Err(failed)
 }
 
 /// The Matrix msgtype for a MIME type.

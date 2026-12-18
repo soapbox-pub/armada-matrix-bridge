@@ -51,6 +51,8 @@ pub struct Bridge {
     typing: tokio::sync::Mutex<HashMap<String, HashSet<String>>>,
     pub crypto: Option<crate::matrix::e2ee::Crypto>,
     encrypted_rooms: RwLock<HashSet<String>>,
+    /// A Nickname picture's `ox` → its decrypted copy in the media repository.
+    pub pictures: std::sync::Mutex<lru::LruCache<String, String>>,
 }
 
 /// Every event a filter matches, paged backwards by `until`: relays answer a
@@ -109,6 +111,7 @@ impl Bridge {
             typing: Default::default(),
             crypto,
             encrypted_rooms: RwLock::default(),
+            pictures: std::sync::Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).expect("nonzero"))),
         })
     }
 

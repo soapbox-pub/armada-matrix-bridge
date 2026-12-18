@@ -22,7 +22,8 @@ Either way:
 
 - **Everyone keeps their own identity.**
   - Each Armada member is a separate Matrix user (`@armada_npub1…`), with the
-    name and picture from their profile.
+    name and picture from their profile, or the Nickname and picture they go
+    by in that community.
   - Each Matrix user posts to Armada under their own Armada key. The key is
     derived from their MXID, so it's stable without being stored. It goes by
     their Matrix name and avatar as its Nickname in the community.
@@ -54,7 +55,7 @@ Either way:
 | Poll (kind 1068) | Text summary |
 | Disappearing messages (CORD-08) | Redacted on Matrix when they expire on Armada |
 | Kick or ban of a member | Their Armada user is removed from the rooms; a ban also redacts what they posted |
-| Nickname (CORD-04 §10) | Their Armada user's name in that community's rooms |
+| Nickname and its picture (CORD-04 §10) | Their Armada user's name and avatar in that community's rooms; a Matrix user's name and avatar are their puppet's |
 | Channels, names, order, community name/description/icon | Rooms, names, space order, space name/topic/avatar |
 
 Every Matrix → Armada message carries a NIP-48 `proxy` tag linking back to its

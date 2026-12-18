@@ -16,7 +16,7 @@ use concord::kinds::{self, Plane};
 use concord::rumor::Rumor;
 use concord::stream::{Opened, StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
 use concord::Bytes32;
-use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, OwnNickname, TimeoutBook, WantedPicture, fold_timeouts};
+use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, OwnNickname, Picture, TimeoutBook, WantedPicture, fold_timeouts};
 use concord::judge::{Post, Verdict, judge_post};
 use concord::roles::perm;
 use nostr::prelude::{Event, Filter, Keys, Kind, PublicKey, Timestamp};
@@ -169,6 +169,8 @@ pub struct Community {
     pub members: HashMap<String, Coalesced>,
     /// The Nicknames members go by here (CORD-04 §10), from the live epoch.
     pub nicknames: HashMap<String, String>,
+    /// The pictures riding them.
+    pub pictures: HashMap<String, Picture>,
     /// Puppet → the "Guestbook epoch|name|avatar" its own Nickname was last
     /// seen to show: its Matrix profile is judged again only once that moves.
     pub named: HashMap<String, String>,
@@ -388,12 +390,25 @@ impl Community {
         let members = concord::guestbook::coalesce(&opened, &opts);
         let live = self.m.current_guestbook_stream().pk_hex();
         let here: Vec<Opened> = opened.into_iter().filter(|e| e.stream_pk == live).collect();
-        let nicknames = concord::guestbook::fold_nicknames(&here, now_ms(), &f.banned, &self.timeouts(), |actor, target, citation| {
+        let shown = concord::guestbook::fold_identities(&here, now_ms(), &f.banned, &self.timeouts(), |actor, target, citation| {
             concord::guestbook::may_name(f, actor, target) && (actor == target || f.citation_satisfied(&cid, actor, citation))
         });
         self.history = history;
         self.members = members;
-        self.nicknames = nicknames;
+        self.nicknames = shown.nicknames;
+        self.pictures = shown.pictures;
+    }
+
+    /// Each member's Nickname and picture as shown here, to tell what a change moved.
+    fn shown(&self) -> HashMap<String, (Option<String>, Option<String>)> {
+        let mut out: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+        for (pk, nick) in &self.nicknames {
+            out.entry(pk.clone()).or_default().0 = Some(nick.clone());
+        }
+        for (pk, picture) in &self.pictures {
+            out.entry(pk.clone()).or_default().1 = Some(picture.ox.clone());
+        }
+        out
     }
 
     /// What `me`'s own Nickname needs to show `nick` and `picture` (CORD-04
@@ -408,10 +423,11 @@ impl Community {
         })
     }
 
-    /// Show changed Nicknames on Matrix, as each ghost's name in the rooms it's in.
-    async fn rename_ghosts(&mut self, before: &HashMap<String, String>) {
-        let changed: Vec<String> =
-            self.nicknames.keys().chain(before.keys()).filter(|pk| self.nicknames.get(*pk) != before.get(*pk)).cloned().collect::<HashSet<_>>().into_iter().collect();
+    /// Show changed Nicknames and pictures on Matrix, as each ghost's name
+    /// and avatar in the rooms it's in.
+    async fn rename_ghosts(&mut self, before: &HashMap<String, (Option<String>, Option<String>)>) {
+        let now = self.shown();
+        let changed: Vec<String> = now.keys().chain(before.keys()).filter(|pk| now.get(*pk) != before.get(*pk)).cloned().collect::<HashSet<_>>().into_iter().collect();
         for hex in changed {
             let Ok(pk) = PublicKey::from_hex(&hex) else { continue };
             let rooms: Vec<String> = self.portals.values().map(|p| p.room_id.clone()).collect();
@@ -710,9 +726,9 @@ impl Community {
         let was_banned = self.folded.banned.contains(&self.b.bot_hex());
         let banned_before = self.folded.banned.clone();
         let ledgers_before = self.folded.writers.clone();
-        let nicknames_before = self.nicknames.clone();
+        let shown_before = self.shown();
         self.refold();
-        self.rename_ghosts(&nicknames_before).await;
+        self.rename_ghosts(&shown_before).await;
         self.take_staff_key().await;
         self.refresh_access(false).await;
         self.subscribe();
@@ -804,9 +820,9 @@ impl Community {
         if opened.rumor.kind == kinds::TIMEOUT {
             return Ok(());
         }
-        let nicknames_before = self.nicknames.clone();
+        let shown_before = self.shown();
         self.regroup();
-        self.rename_ghosts(&nicknames_before).await;
+        self.rename_ghosts(&shown_before).await;
         self.on_departures().await;
         // A departure ends a writer's standing from when it happened (CORD-03 §1).
         let departed = match opened.rumor.kind {
@@ -1404,6 +1420,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         history: HashMap::new(),
         members: HashMap::new(),
         nicknames: HashMap::new(),
+        pictures: HashMap::new(),
         named: HashMap::new(),
         access: Default::default(),
         waiting: Default::default(),
