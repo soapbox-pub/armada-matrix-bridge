@@ -24,7 +24,8 @@ Either way:
   - Each Armada member is a separate Matrix user (`@armada_npub1…`), with the
     name and picture from their profile.
   - Each Matrix user posts to Armada under their own Armada key. The key is
-    derived from their MXID, so it's stable without being stored.
+    derived from their MXID, so it's stable without being stored. It goes by
+    their Matrix name and avatar as its Nickname in the community.
   - No messages arrive as "the bridge says X said Y".
 - **Both sides must agree.**
   - A Matrix user starts a bridge (everyone, or only the users the operator
@@ -113,8 +114,9 @@ onto a Matrix homeserver, so:
   plaintext. Set `[encryption] default = true` for new rooms, or enable
   encryption in a room.
 - **What becomes public on Nostr:**
-  - Matrix users' display names and avatars, as their puppets' kind 0 profiles;
   - the bot's profile, DM relay list (10050), and command manifest (10304).
+  - Matrix users' names and avatars stay inside the community: each puppet's
+    is its Nickname, sealed on the Guestbook, the avatar encrypted on Blossom.
   - Message content never leaves the encrypted Concord streams.
 
 ## Armada commands

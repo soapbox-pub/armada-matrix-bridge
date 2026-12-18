@@ -16,7 +16,7 @@ use concord::kinds::{self, Plane};
 use concord::rumor::Rumor;
 use concord::stream::{Opened, StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
 use concord::Bytes32;
-use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, TimeoutBook, fold_timeouts};
+use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, OwnNickname, TimeoutBook, WantedPicture, fold_timeouts};
 use concord::judge::{Post, Verdict, judge_post};
 use concord::roles::perm;
 use nostr::prelude::{Event, Filter, Keys, Kind, PublicKey, Timestamp};
@@ -169,6 +169,9 @@ pub struct Community {
     pub members: HashMap<String, Coalesced>,
     /// The Nicknames members go by here (CORD-04 §10), from the live epoch.
     pub nicknames: HashMap<String, String>,
+    /// Puppet → the "Guestbook epoch|name|avatar" its own Nickname was last
+    /// seen to show: its Matrix profile is judged again only once that moves.
+    pub named: HashMap<String, String>,
     pub access: super::posting::AccessBook,
     /// Chat not shown yet that may be: judged again as things move.
     pub waiting: super::to_matrix::Waiting,
@@ -391,6 +394,18 @@ impl Community {
         self.history = history;
         self.members = members;
         self.nicknames = nicknames;
+    }
+
+    /// What `me`'s own Nickname needs to show `nick` and `picture` (CORD-04
+    /// §10), judged against the Guestbook as held across epochs.
+    pub fn own_nickname(&self, me: &str, nick: &str, picture: WantedPicture) -> OwnNickname {
+        let f = &self.folded;
+        let cid = self.id_bytes;
+        let opened: Vec<Opened> = self.guestbook.values().cloned().collect();
+        let live = self.m.current_guestbook_stream().pk_hex();
+        concord::guestbook::own_nickname(&opened, &live, me, nick, picture, now_ms(), &f.banned, &self.timeouts(), |actor, target, citation| {
+            concord::guestbook::may_name(f, actor, target) && (actor == target || f.citation_satisfied(&cid, actor, citation))
+        })
     }
 
     /// Show changed Nicknames on Matrix, as each ghost's name in the rooms it's in.
@@ -1389,6 +1404,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         history: HashMap::new(),
         members: HashMap::new(),
         nicknames: HashMap::new(),
+        named: HashMap::new(),
         access: Default::default(),
         waiting: Default::default(),
         role_setting: super::auto_role::RoleSetting::from_column(row.bridged_role.clone()),

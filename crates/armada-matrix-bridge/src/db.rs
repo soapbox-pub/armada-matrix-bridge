@@ -506,15 +506,6 @@ impl Db {
         Ok(())
     }
 
-    pub async fn puppet_profile_hash(&self, pubkey: &str) -> Result<Option<String>> {
-        Ok(self.one("SELECT profile_hash FROM puppets WHERE pubkey = $1", &[&pubkey]).await?.and_then(|r| r.get(0)))
-    }
-
-    pub async fn set_puppet_profile_hash(&self, pubkey: &str, hash: &str) -> Result<()> {
-        self.exec("UPDATE puppets SET profile_hash = $2 WHERE pubkey = $1", &[&pubkey, &hash]).await?;
-        Ok(())
-    }
-
     pub async fn puppet_joined(&self, cid: &str, pubkey: &str, epoch: u64) -> Result<bool> {
         Ok(self.one("SELECT 1 FROM puppet_joins WHERE community_id = $1 AND pubkey = $2 AND root_epoch = $3", &[&cid, &pubkey, &(epoch as i64)]).await?.is_some())
     }

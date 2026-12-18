@@ -254,12 +254,23 @@ impl Client {
 
     /// Download an `mxc://` URI through authenticated media, capped at `max_bytes`.
     pub async fn download(&self, mxc: &str, max_bytes: u64) -> Result<(Vec<u8>, Option<String>)> {
+        self.media("download", mxc, &[], max_bytes).await
+    }
+
+    /// The homeserver's thumbnail of an `mxc://` image, scaled to fit `size`
+    /// pixels square, through authenticated media, capped at `max_bytes`.
+    pub async fn thumbnail(&self, mxc: &str, size: u32, max_bytes: u64) -> Result<(Vec<u8>, Option<String>)> {
+        let size = size.to_string();
+        self.media("thumbnail", mxc, &[("width", &size), ("height", &size), ("method", "scale")], max_bytes).await
+    }
+
+    async fn media(&self, endpoint: &str, mxc: &str, query: &[(&str, &str)], max_bytes: u64) -> Result<(Vec<u8>, Option<String>)> {
         let rest = mxc.strip_prefix("mxc://").ok_or_else(|| anyhow!("not an mxc URI: {mxc}"))?;
         let (server, media) = rest.split_once('/').ok_or_else(|| anyhow!("malformed mxc URI"))?;
-        let path = format!("/_matrix/client/v1/media/download/{}/{}", enc(server), enc(media));
-        let res = self.builder(Method::GET, &path, As::BOT).send().await?;
+        let path = format!("/_matrix/client/v1/media/{endpoint}/{}/{}", enc(server), enc(media));
+        let res = self.builder(Method::GET, &path, As::BOT).query(query).send().await?;
         if !res.status().is_success() {
-            return Err(anyhow!("media download failed: {}", res.status()));
+            return Err(anyhow!("media {endpoint} failed: {}", res.status()));
         }
         if res.content_length().is_some_and(|l| l > max_bytes) {
             return Err(anyhow!("media exceeds {max_bytes} bytes"));

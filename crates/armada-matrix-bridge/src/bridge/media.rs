@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use concord::guestbook::Picture;
 use concord::media::{self, Imeta};
 use nostr::prelude::{Keys, Kind, Tag, Timestamp, UnsignedEvent};
 
@@ -180,6 +181,15 @@ pub async fn upload_attachment(b: &Bridge, keys: &Keys, plain: &[u8], mime: &str
         encryption: Some(key),
         ..Default::default()
     })
+}
+
+/// Encrypt an image as a Community's icon is and put it on Blossom, as a
+/// Nickname's picture (CORD-04 §10).
+pub async fn upload_picture(b: &Bridge, keys: &Keys, image: &[u8], mime: &str) -> Result<Picture> {
+    let (blob, key) = media::encrypt(image);
+    let x = media::sha256_hex(&blob);
+    let url = upload_blob(b, keys, blob).await?;
+    Ok(Picture::new(&url, mime, &x, &media::sha256_hex(image), &key, &[]))
 }
 
 /// The Matrix msgtype for a MIME type.

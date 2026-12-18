@@ -7,12 +7,11 @@ use concord::chat::{self, Binding, Target};
 use concord::kinds::{self, Plane};
 use concord::stream::WrapOptions;
 use nostr::prelude::{Keys, PublicKey};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 
 use super::community::Community;
 use super::posting::{PostRefused, with_tags};
-use concord::guestbook::MemberState;
+use concord::guestbook::{MemberState, OwnNickname, WantedPicture};
 use concord::community::ChannelView;
 use super::{format, now_ms};
 use crate::config::Permission;
@@ -24,41 +23,11 @@ fn proxy_tag(c: &Community, room: &str, event_id: &str) -> Vec<String> {
 }
 
 /// The puppet for a Matrix user, joined to the community at the current epoch
-/// and with a current profile.
+/// and named there as on Matrix.
 async fn puppet(c: &mut Community, mxid: &str) -> Result<Keys> {
     let keys = c.b.keys.puppet(mxid);
     let hex = keys.public_key().to_hex();
     c.b.db.upsert_puppet(&hex, mxid).await?;
-
-    let profile = c.b.mx.profile(mxid).await.unwrap_or_default();
-    let name = profile.get("displayname").and_then(Value::as_str).unwrap_or(mxid).to_owned();
-    let avatar = profile.get("avatar_url").and_then(Value::as_str).map(str::to_owned);
-    let hash = hex::encode(Sha256::digest(format!("{name}\0{}", avatar.as_deref().unwrap_or("")).as_bytes()));
-    if c.b.db.puppet_profile_hash(&hex).await?.as_deref() != Some(hash.as_str()) {
-        let mut metadata = json!({
-            "name": format!("{name}{}", c.b.config.bridge.puppet_name_suffix),
-            "about": format!("Bridged from Matrix ({}).", c.b.config.homeserver.server_name),
-        });
-        if let Some(mxc) = &avatar {
-            match c.b.mx.download(mxc, 5 * 1024 * 1024).await {
-                Ok((bytes, _)) => match super::media::upload_blob(&c.b, &keys, bytes).await {
-                    Ok(url) => metadata["picture"] = json!(url),
-                    Err(e) => tracing::debug!(%mxid, error = %e, "could not upload avatar to Blossom"),
-                },
-                Err(e) => tracing::debug!(%mxid, error = %e, "could not download avatar"),
-            }
-        }
-        let event = nostr::event::FinalizeEvent::finalize(
-            nostr::prelude::UnsignedEvent::new(keys.public_key(), nostr::prelude::Timestamp::now(), nostr::prelude::Kind::Metadata, [], metadata.to_string()),
-            &keys,
-        )?;
-        let mut relays = c.b.relays();
-        relays.extend(c.relays());
-        let res = c.b.pool.publish(&relays, &event, std::time::Duration::from_secs(10)).await;
-        if !res.accepted.is_empty() {
-            c.b.db.set_puppet_profile_hash(&hex, &hash).await?;
-        }
-    }
 
     // Joined only while the Guestbook, read whole, holds no standing state of
     // theirs: never over a Join (a Refounding's snapshot carries one across),
@@ -71,7 +40,97 @@ async fn puppet(c: &mut Community, mxid: &str) -> Result<Keys> {
         c.on_own_guestbook(&wrap).await;
         c.b.db.set_puppet_joined(&c.id, &hex, c.m.root_epoch).await?;
     }
+    // A name is cosmetic: what the puppet is about to send goes all the same.
+    if let Err(e) = name_puppet(c, mxid, &keys).await {
+        tracing::warn!(%mxid, error = %format!("{e:#}"), "couldn't name a puppet");
+    }
     Ok(keys)
+}
+
+/// Name the puppet as on Matrix, avatar and all, by its own Nickname in the
+/// community (CORD-04 §10): sealed on the Guestbook, the picture encrypted on
+/// Blossom, so nothing about the person is published outside it. Written when
+/// their Matrix name or avatar changed since its own last one, so an Armada
+/// moderator's rename stands until one does, and carried onto a Refounding's
+/// new epoch. An avatar that won't fetch or upload keeps the standing picture.
+async fn name_puppet(c: &mut Community, mxid: &str, keys: &Keys) -> Result<()> {
+    let profile = c.b.mx.profile(mxid).await.unwrap_or_default();
+    let name = profile.get("displayname").and_then(Value::as_str).filter(|n| !n.trim().is_empty()).unwrap_or(mxid).to_owned();
+    let avatar = profile.get("avatar_url").and_then(Value::as_str).filter(|a| a.starts_with("mxc://")).map(str::to_owned);
+    let hex = keys.public_key().to_hex();
+    let fingerprint = format!("{}|{name}|{}", c.m.current_guestbook_stream().pk_hex(), avatar.as_deref().unwrap_or(""));
+    if c.named.get(&hex) == Some(&fingerprint) {
+        return Ok(());
+    }
+    let nick = puppet_nickname(&name, &c.b.config.bridge.puppet_name_suffix);
+    let image = match &avatar {
+        Some(mxc) => avatar_image(c, mxc).await,
+        None => None,
+    };
+    let ox = image.as_ref().map(|(bytes, _)| concord::media::sha256_hex(bytes));
+    let wanted = match (&avatar, &ox) {
+        (None, _) => WantedPicture::None,
+        (Some(_), Some(ox)) => WantedPicture::Image(ox),
+        (Some(_), None) => WantedPicture::Keep,
+    };
+    let mut decision = c.own_nickname(&hex, &nick, wanted);
+    let upload = match (&decision, image) {
+        (OwnNickname::Write { keep: None }, Some(image)) => Some(image),
+        _ => None,
+    };
+    let mut picture = None;
+    if let Some((bytes, mime)) = upload {
+        match super::media::upload_picture(&c.b, keys, &bytes, &mime).await {
+            Ok(uploaded) => picture = Some(uploaded),
+            Err(e) => {
+                tracing::warn!(%mxid, error = %format!("{e:#}"), "couldn't upload a puppet's picture");
+                decision = c.own_nickname(&hex, &nick, WantedPicture::Keep);
+            }
+        }
+    }
+    let rumor = match decision {
+        OwnNickname::Stands => None,
+        OwnNickname::Barred => {
+            tracing::debug!(%mxid, community = %c.id, "the puppet may not name itself here");
+            None
+        }
+        OwnNickname::Carry(rumor) => Some(rumor),
+        OwnNickname::Write { keep } => Some(concord::guestbook::nickname(&hex, &hex, &nick, now_ms(), None, picture.or(keep).as_ref())),
+    };
+    if let Some(rumor) = rumor {
+        let wrap = c.publish(&rumor, Plane::Guestbook, &c.m.current_guestbook_stream(), keys, WrapOptions::default()).await.context("puppet Nickname")?;
+        c.on_own_guestbook(&wrap).await;
+    }
+    c.named.insert(hex, fingerprint);
+    Ok(())
+}
+
+/// A Matrix display name as a puppet's Nickname, the configured suffix kept
+/// whole and the name cut to fit (CORD-04 §10).
+fn puppet_nickname(name: &str, suffix: &str) -> String {
+    let room = concord::guestbook::NICKNAME_MAX_CHARS.saturating_sub(suffix.chars().count());
+    let name: String = concord::guestbook::nickname_from(name).chars().take(room).collect();
+    concord::guestbook::nickname_from(&format!("{}{suffix}", name.trim_end()))
+}
+
+/// A Matrix avatar as a small image for a puppet's picture: the homeserver's
+/// 256 px thumbnail, else the file itself when it's small enough.
+async fn avatar_image(c: &Community, mxc: &str) -> Option<(Vec<u8>, String)> {
+    let cap = concord::guestbook::PICTURE_WRITE_MAX_BYTES as u64;
+    let fetched = match c.b.mx.thumbnail(mxc, 256, cap).await {
+        Ok(thumbnail) => Ok(thumbnail),
+        Err(_) => c.b.mx.download(mxc, cap).await,
+    };
+    match fetched {
+        Ok((bytes, mime)) => {
+            let mime = mime.map(|m| m.split(';').next().unwrap_or_default().trim().to_owned()).filter(|m| m.starts_with("image/"));
+            mime.map(|m| (bytes, m))
+        }
+        Err(e) => {
+            tracing::debug!(%mxc, error = %format!("{e:#}"), "couldn't fetch an avatar for a puppet's picture");
+            None
+        }
+    }
 }
 
 /// A NIP-30 `emoji` tag for a Matrix custom emoji, its image on Blossom.
@@ -390,4 +449,18 @@ pub async fn typing(c: &mut Community, room: &str, user: &str) -> Result<()> {
     let rumor = with_tags(chat::typing(&b, &author, now_ms()), writer_tags);
     c.publish(&rumor, Plane::Chat, &stream, &keys, WrapOptions { ephemeral: true, ..Default::default() }).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::puppet_nickname;
+
+    #[test]
+    fn a_matrix_name_keeps_its_suffix_whole_within_a_nicknames_thirty_two() {
+        assert_eq!(puppet_nickname("alice\n", " (Matrix)"), "alice (Matrix)");
+        let long = puppet_nickname(&"x".repeat(40), " (Matrix)");
+        assert_eq!(long.chars().count(), 32);
+        assert!(long.ends_with("x (Matrix)"));
+        assert_eq!(puppet_nickname("a b                              c", " (Matrix)"), "a b (Matrix)", "no gap left before the suffix");
+    }
 }
