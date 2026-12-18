@@ -10,6 +10,7 @@
 //! queries take what [`MAX_REQS`] leaves, and wait their turn past it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -20,11 +21,13 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
-use crate::Shared;
 use crate::wire;
+use crate::{AddressGuard, Shared};
 
 /// REQs kept open on one connection, standing and one-shot. The stock relays
 /// allow 20; the margin covers a bin's replacement, which goes out before the
@@ -272,6 +275,28 @@ pub(crate) fn is_auth_required(reason: &str) -> bool {
         || reason.contains(": auth-required:")
 }
 
+/// A TCP connection to a relay's host, at the addresses `guard` admitted: the
+/// name is resolved once, here, so what was judged is what is dialled. TLS and
+/// the `Host` header still name the host (the handshake runs over this socket).
+async fn dial_admitted(url: &str, uri: &Uri, guard: &AddressGuard) -> Result<TcpStream, String> {
+    let host = uri.host().ok_or("no host")?;
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let port = uri.port_u16().or(match uri.scheme_str() {
+        Some("wss") => Some(443),
+        Some("ws") => Some(80),
+        _ => None,
+    });
+    let port = port.ok_or("not a ws or wss URL")?;
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.map_err(|e| e.to_string())?.collect();
+    let ips: Vec<IpAddr> = addresses.iter().map(|a| a.ip()).collect();
+    if ips.is_empty() || !guard(url, &ips) {
+        return Err(format!("refusing to dial {host}: the pool's guard doesn't admit {ips:?}"));
+    }
+    let socket = TcpStream::connect(&addresses[..]).await.map_err(|e| e.to_string())?;
+    let _ = socket.set_nodelay(true);
+    Ok(socket)
+}
+
 fn tls_connector() -> Connector {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let config = CONFIG.get_or_init(|| {
@@ -369,15 +394,18 @@ impl RelayTask {
         } else {
             Connector::Plain
         };
-        let fut = tokio_tungstenite::connect_async_tls_with_config(
-            self.url.as_str(),
-            Some(config),
-            true,
-            Some(connector),
-        );
+        let fut = async {
+            let Some(guard) = &self.shared.guard else {
+                let connected = tokio_tungstenite::connect_async_tls_with_config(self.url.as_str(), Some(config), true, Some(connector)).await;
+                return connected.map(|(ws, _)| ws).map_err(|e| e.to_string());
+            };
+            let request = self.url.as_str().into_client_request().map_err(|e| e.to_string())?;
+            let socket = dial_admitted(&self.url, request.uri(), guard).await?;
+            let connected = tokio_tungstenite::client_async_tls_with_config(request, socket, Some(config), Some(connector)).await;
+            connected.map(|(ws, _)| ws).map_err(|e| e.to_string())
+        };
         match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {
-            Ok(Ok((ws, _))) => Ok(ws),
-            Ok(Err(e)) => Err(e.to_string()),
+            Ok(result) => result,
             Err(_) => Err("timed out".to_string()),
         }
     }

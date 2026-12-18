@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use mock::MockRelay;
 use nostr::prelude::*;
-use relay_pool::{Pool, PoolEvent};
+use relay_pool::{AddressGuard, Pool, PoolEvent};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout};
 
@@ -201,6 +201,39 @@ async fn query_times_out_on_unreachable_relay() {
         start.elapsed() < Duration::from_secs(2),
         "connection failure should end the query"
     );
+}
+
+/// A guarded pool judges the addresses it is about to dial, and dials no
+/// other: refused, the relay is never reached at all.
+#[tokio::test]
+async fn a_guarded_pool_dials_only_the_addresses_its_guard_admits() {
+    use std::net::IpAddr;
+    use std::sync::{Arc, Mutex};
+
+    let relay = MockRelay::start(false).await;
+    let author = Keys::generate();
+    let stored = note(&author, 1, "one", 1_700_000_000);
+    relay.store(stored.clone());
+    let filter = || vec![Filter::new().author(author.public_key())];
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let refuse: AddressGuard = {
+        let asked = asked.clone();
+        Arc::new(move |url: &str, ips: &[IpAddr]| {
+            asked.lock().unwrap().push((url.to_string(), ips.to_vec()));
+            false
+        })
+    };
+    let (pool, _rx) = Pool::guarded(Keys::generate(), refuse);
+    assert!(pool.query(std::slice::from_ref(&relay.url), filter(), Duration::from_secs(5)).await.is_empty());
+    assert_eq!(relay.connections(), 0);
+    let url = relay_pool::normalize_relay_url(&relay.url).unwrap();
+    assert_eq!(asked.lock().unwrap().clone(), vec![(url, vec![IpAddr::from([127, 0, 0, 1])])]);
+
+    let loopback: AddressGuard = Arc::new(|_: &str, ips: &[IpAddr]| ips.iter().all(|ip| ip.is_loopback()));
+    let (pool, _rx) = Pool::guarded(Keys::generate(), loopback);
+    let events = pool.query(std::slice::from_ref(&relay.url), filter(), Duration::from_secs(5)).await;
+    assert_eq!(events.iter().map(|e| e.id).collect::<Vec<_>>(), vec![stored.id]);
 }
 
 /// A relay refusing connections (a 429, say) is retried on the backoff, not

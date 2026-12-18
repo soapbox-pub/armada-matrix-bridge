@@ -228,6 +228,15 @@ async fn resolve(hostname: &str, reach: Reach) -> Resolution {
     Resolution::Admitted(addresses)
 }
 
+/// The relay pool's guard ([`relay_pool::Pool::guarded`]), judging the addresses
+/// a connection is about to dial: one of the bridge's `configured` relays goes
+/// wherever it resolves (the operator's own, local ones included), any other only
+/// where every address is public. [`vet_relays`] judged the name before it was
+/// dialled; this judges what it resolves to at each connect, after any change.
+pub fn relay_guard(configured: Vec<String>) -> relay_pool::AddressGuard {
+    std::sync::Arc::new(move |relay: &str, ips: &[IpAddr]| configured.iter().any(|c| c == relay) || ips.iter().all(|ip| !is_private_ip(*ip)))
+}
+
 /// What vetting one relay found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelayVerdict {
@@ -748,6 +757,18 @@ mod tests {
         assert_eq!(vetted, VettedRelays { dial: list(&["wss://1.1.1.1/", "ws://8.8.8.8:7777"]), unresolved: false });
         // Nothing left to dial: the bridge's own relays.
         assert_eq!(vet_relays(&list(&["ws://127.0.0.1:6379/"]), &configured).await.dial, configured);
+    }
+
+    #[test]
+    fn the_pool_guard_admits_a_relay_only_where_every_address_is_public_but_the_operators_own() {
+        let guard = relay_guard(vec!["ws://127.0.0.1:7777".into()]);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(guard("ws://127.0.0.1:7777", &[ip("127.0.0.1")]));
+        assert!(guard("wss://relay.example.com", &[ip("1.1.1.1"), ip("2606:4700::1111")]));
+        // A rebinding: the name that was vetted now answers privately, wholly or in part.
+        assert!(!guard("wss://relay.example.com", &[ip("10.0.0.5")]));
+        assert!(!guard("wss://relay.example.com", &[ip("1.1.1.1"), ip("169.254.169.254")]));
+        assert!(!guard("wss://relay.example.com", &[ip("64:ff9b::a00:5")]));
     }
 
     #[tokio::test]

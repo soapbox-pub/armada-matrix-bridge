@@ -114,7 +114,15 @@ pub(crate) struct Shared {
     main_keys: Keys,
     events: mpsc::UnboundedSender<PoolEvent>,
     state: Mutex<State>,
+    pub(crate) guard: Option<AddressGuard>,
 }
+
+/// Whether a relay may be dialled at the addresses its host resolved to, asked
+/// with its URL at every connect ([`Pool::guarded`]). The connection is then
+/// made to exactly those addresses: a verdict about a name, reached before the
+/// pool resolved it again, would let a host whose DNS answers differently on the
+/// next lookup (a rebinding) be dialled somewhere it was never judged.
+pub type AddressGuard = Arc<dyn Fn(&str, &[std::net::IpAddr]) -> bool + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -308,11 +316,21 @@ fn normalize_all(relays: &[String]) -> BTreeSet<String> {
 
 impl Pool {
     pub fn new(main_keys: Keys) -> (Pool, mpsc::UnboundedReceiver<PoolEvent>) {
+        Self::build(main_keys, None)
+    }
+
+    /// [`Pool::new`], dialling a relay only at addresses `guard` admits.
+    pub fn guarded(main_keys: Keys, guard: AddressGuard) -> (Pool, mpsc::UnboundedReceiver<PoolEvent>) {
+        Self::build(main_keys, Some(guard))
+    }
+
+    fn build(main_keys: Keys, guard: Option<AddressGuard>) -> (Pool, mpsc::UnboundedReceiver<PoolEvent>) {
         let (events, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             main_keys,
             events,
             state: Mutex::new(State::default()),
+            guard,
         });
         let pool = Pool {
             inner: Arc::new(Inner { shared }),

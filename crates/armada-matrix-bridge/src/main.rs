@@ -128,7 +128,8 @@ async fn run(config: Config, keyring: keys::KeyRing) -> Result<()> {
     let bot = bot_keys(&config, &keyring)?;
     let db = db::Db::connect(&config.database.url, config.database.max_connections, keyring.clone()).await.context("connecting to Postgres")?;
     let mx = matrix::Client::new(&config.homeserver.url, &registration.as_token);
-    let (pool, pool_rx) = relay_pool::Pool::new(bot.clone());
+    let configured = config.bridge.relays.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
+    let (pool, pool_rx) = relay_pool::Pool::guarded(bot.clone(), net::relay_guard(configured));
     let bind = config.appservice.bind.clone();
     let b = bridge::Bridge::new(config, keyring, bot, db, mx, pool);
     tracing::info!(npub = %b.bot_npub(), mxid = %b.bot_mxid, "starting");
