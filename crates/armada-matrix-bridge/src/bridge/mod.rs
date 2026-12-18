@@ -374,7 +374,7 @@ impl Bridge {
                 return;
             }
         } else if let Some(handle) = self.handle(&cid).await {
-            let _ = handle.tx.send(Msg::DirectInvite(Box::new(invite)));
+            let _ = handle.tx.send(Msg::DirectInvite { invite: Box::new(invite), wrap: event.id.to_hex() });
             return;
         }
         // The root's anchor is read from the relays; an unanswered read defers

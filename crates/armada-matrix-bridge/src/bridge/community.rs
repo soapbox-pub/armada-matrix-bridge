@@ -5,12 +5,13 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use concord::community::{ChannelView, Membership, RekeyOutcome};
 use concord::control::{FoldedControl, fold_control};
 use concord::direct_invite::{DirectInvite, VendVerdict, judge_vend};
+use concord::invite::{BundleChannel, InviteBundle};
 use concord::edition::{Edition, parse_edition};
 use concord::kinds::{self, Plane};
 use concord::rumor::Rumor;
@@ -101,9 +102,12 @@ pub enum Msg {
     Wrap { plane: PlaneSub, relay: String, event: Box<Event> },
     Matrix(Box<Value>),
     Typing { room: String, user: String },
-    DirectInvite(Box<DirectInvite>),
+    /// With the wrap it came in, which is unmarked while a key of it is held.
+    DirectInvite { invite: Box<DirectInvite>, wrap: String },
     Command(Command, oneshot::Sender<String>),
     Tick,
+    /// Read the Control Plane again for what a held key waits on.
+    ResweepControl,
 }
 
 #[derive(Clone)]
@@ -201,6 +205,73 @@ pub struct Community {
     scrub: Arc<Scrub>,
     /// The relays the community names, and those of them vetted to dial.
     relays_vetted: (Vec<String>, Vec<String>),
+    /// Vended keys the fold refused in a way a Grant still in flight explains,
+    /// judged again as the fold moves (see [`VEND_HOLD`]).
+    held_vends: Vec<HeldVend>,
+    resweep_pending: bool,
+    last_resweep: Option<Instant>,
+}
+
+/// How long, at most, a vended key the fold refuses as not yet entitled is held
+/// for the Grant behind it, which is sent with it and often lands after; the
+/// invite's own shelf life when that is shorter. Armada adopts such a key
+/// whenever its fold comes to stand behind it; the bridge has no manual Accept
+/// to fall back on past that.
+const VEND_HOLD: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// After a key is held, the Control Plane is read again once this much later,
+/// for a Grant the live subscription missed (Armada `CATCH_UP_RESWEEP_MS`).
+const VEND_RESWEEP: Duration = Duration::from_secs(4);
+/// The least time between two such reads.
+const RESWEEP_EVERY: Duration = Duration::from_secs(300);
+
+/// Invites held from one inviter at once; a newer one lets that inviter's
+/// oldest go.
+const HELD_PER_INVITER: usize = 4;
+
+/// A Direct Invite's keys held for the Grant behind them.
+struct HeldVend {
+    invite: DirectInvite,
+    /// Unmarked while held, so a restart reads it from the inbox again.
+    wrap: String,
+    until: Instant,
+}
+
+/// A Direct Invite's channel keys as the fold judges them now.
+#[derive(Debug, Default)]
+struct VendSort {
+    adopt: Vec<BundleChannel>,
+    /// Refused only as a Grant still in flight would explain: not yet entitled,
+    /// or a sender not yet authorized. Empty once `may_wait` is false.
+    wait: Vec<BundleChannel>,
+    refused: Vec<(String, VendVerdict)>,
+}
+
+fn sort_vends(folded: &FoldedControl, me: &str, m: &Membership, inviter: &str, channels: &[BundleChannel], may_wait: bool) -> VendSort {
+    let mut out = VendSort::default();
+    for ch in channels {
+        let held = m.private_channels.iter().find(|h| h.id.eq_ignore_ascii_case(&ch.id)).map(|h| h.epoch);
+        match judge_vend(folded, me, inviter, ch, held) {
+            VendVerdict::Adopt => out.adopt.push(ch.clone()),
+            VendVerdict::NotEntitled | VendVerdict::SenderUnauthorized if may_wait => out.wait.push(ch.clone()),
+            verdict => out.refused.push((ch.id.clone(), verdict)),
+        }
+    }
+    out
+}
+
+/// Of the keys waiting, those worth holding: a member's, as only a member has the
+/// root and control key `Membership::adopt_catch_up` requires of a bundle, from
+/// no one banned, and newer than the epoch held. `judge_vend` asks entitlement
+/// first, so without this anyone naming a live private channel would be held.
+fn holdable(m: &Membership, folded: &FoldedControl, bundle: &InviteBundle, inviter: &str, wait: Vec<BundleChannel>) -> Vec<BundleChannel> {
+    let member = bundle.community_root.eq_ignore_ascii_case(&m.root)
+        && bundle.root_epoch == m.root_epoch
+        && bundle.control_pk.as_deref().map(str::to_lowercase) == m.control_pk.as_deref().map(str::to_lowercase);
+    if !member || folded.banned.contains(inviter) {
+        return vec![];
+    }
+    wait.into_iter().filter(|ch| m.private_channels.iter().find(|h| h.id.eq_ignore_ascii_case(&ch.id)).is_none_or(|h| ch.epoch > h.epoch)).collect()
 }
 
 /// The bridge's own wraps in deleted Channels: being deleted, or owed a
@@ -355,12 +426,12 @@ impl Community {
     async fn refresh_access(&mut self, force: bool) {
         let planes = super::posting::access_planes(self);
         let moved = planes.len() != self.access.planes.len() || planes.keys().any(|k| !self.access.planes.contains_key(k));
-        let keys = if force || moved {
+        if force || moved {
             self.reparse_access().await;
-            self.take_access_keys()
-        } else {
-            false
-        };
+        }
+        // A Grant a control change brought may entitle a delivery already read,
+        // one that arrived before it (CORD-03 §5).
+        let keys = self.take_access_keys();
         let views = self.take_history_views();
         if keys || views {
             tracing::info!(community = %self.id, keys, views, "took private channel keys or history from access deliveries");
@@ -779,6 +850,8 @@ impl Community {
         {
             tracing::warn!(community = %self.id, error = %e, "failed to reconcile portals");
         }
+        // A Grant this change brought may stand behind a key that outran it.
+        Box::pin(self.retry_held_vends()).await;
         Box::pin(super::to_matrix::retry_waiting(self)).await;
     }
 
@@ -1035,7 +1108,7 @@ impl Community {
         Ok(())
     }
 
-    async fn on_direct_invite(&mut self, invite: DirectInvite) {
+    async fn on_direct_invite(&mut self, invite: DirectInvite, wrap: String) {
         if self.m.excluded_at.is_some_and(|x| invite.bundle.root_epoch >= x) {
             self.rejoin(&invite).await;
             return;
@@ -1045,20 +1118,110 @@ impl Community {
         // invite, so anyone can seal us a bundle naming a real channel at a
         // higher epoch, which would move everything we mirror into a stream
         // only they read.
+        let sorted = sort_vends(&self.folded, &self.b.bot_hex(), &self.m, &invite.inviter, &invite.bundle.channels, true);
+        self.log_refused(&invite.inviter, &sorted.refused);
+        let wait = holdable(&self.m, &self.folded, &invite.bundle, &invite.inviter, sorted.wait.clone());
+        for ch in sorted.wait.iter().filter(|ch| !wait.iter().any(|w| w.id == ch.id)) {
+            tracing::warn!(community = %self.id, sender = %invite.inviter, channel = %ch.id, "ignoring a vended channel key the fold doesn't stand behind, from no member's bundle");
+        }
+        if !wait.is_empty() {
+            self.hold_vend(&invite, wait, wrap).await;
+        }
+        self.adopt_vended(&invite, sorted.adopt).await;
+    }
+
+    /// Hold `channels` of `invite` for the Grant behind them.
+    async fn hold_vend(&mut self, invite: &DirectInvite, channels: Vec<BundleChannel>, wrap: String) {
+        let channels: Vec<BundleChannel> = channels
+            .into_iter()
+            .filter(|ch| !self.held_vends.iter().any(|h| h.invite.inviter == invite.inviter && h.invite.bundle.channels.iter().any(|c| c.id.eq_ignore_ascii_case(&ch.id) && c.epoch == ch.epoch)))
+            .collect();
+        if channels.is_empty() {
+            return;
+        }
+        let theirs: Vec<usize> = self.held_vends.iter().enumerate().filter(|(_, h)| h.invite.inviter == invite.inviter).map(|(i, _)| i).collect();
+        if theirs.len() >= HELD_PER_INVITER {
+            let gone = self.held_vends.remove(theirs[0]);
+            let ids: Vec<&str> = gone.invite.bundle.channels.iter().map(|c| c.id.as_str()).collect();
+            tracing::warn!(community = %self.id, sender = %gone.invite.inviter, channels = ?ids, "let go of a held channel key for a newer one from the same inviter");
+            self.settle_held(&gone).await;
+        }
+        let ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();
+        tracing::info!(community = %self.id, sender = %invite.inviter, channels = ?ids, "holding a vended channel key for the Grant behind it");
+        let mut held = invite.clone();
+        held.bundle.channels = channels;
+        let _ = self.b.db.unmark_direct_invite(&wrap).await;
+        self.held_vends.push(HeldVend { invite: held, wrap, until: Instant::now() + VEND_HOLD });
+        if !self.resweep_pending
+            && self.last_resweep.is_none_or(|at| at.elapsed() >= RESWEEP_EVERY)
+            && let Some(handle) = self.b.handle(&self.id).await
+        {
+            self.resweep_pending = true;
+            tokio::spawn(async move {
+                tokio::time::sleep(VEND_RESWEEP).await;
+                let _ = handle.tx.send(Msg::ResweepControl);
+            });
+        }
+    }
+
+    /// Judge again the keys held for a Grant in flight, now the fold or the
+    /// clock has moved: adopt what the fold stands behind, and past the hold, or
+    /// once the community is revoked, let the rest go.
+    async fn retry_held_vends(&mut self) {
+        if self.held_vends.is_empty() {
+            return;
+        }
         let me = self.b.bot_hex();
-        let mut bundle = invite.bundle.clone();
-        bundle.channels.retain(|ch| {
-            let held = self.m.private_channels.iter().find(|h| h.id.eq_ignore_ascii_case(&ch.id)).map(|h| h.epoch);
-            match judge_vend(&self.folded, &me, &invite.inviter, ch, held) {
-                VendVerdict::Adopt => true,
-                verdict => {
-                    tracing::warn!(community = %self.id, sender = %invite.inviter, channel = %ch.id, ?verdict, "ignoring a vended channel key");
-                    false
-                }
+        for held in std::mem::take(&mut self.held_vends) {
+            let live = self.status != Status::Revoked && Instant::now() < held.until && !held.invite.is_expired(now_ms());
+            let sorted = sort_vends(&self.folded, &me, &self.m, &held.invite.inviter, &held.invite.bundle.channels, live);
+            self.log_refused(&held.invite.inviter, &sorted.refused);
+            if !sorted.wait.is_empty() {
+                let mut still = held.invite.clone();
+                still.bundle.channels = sorted.wait;
+                self.held_vends.push(HeldVend { invite: still, wrap: held.wrap.clone(), until: held.until });
+            } else {
+                self.settle_held(&held).await;
             }
-        });
+            if live {
+                self.adopt_vended(&held.invite, sorted.adopt).await;
+            }
+        }
+    }
+
+    /// Mark a held invite's wrap read again once nothing of it waits: unmarked, a
+    /// restart would read it as new, and to a revoked community as an invitation back.
+    async fn settle_held(&self, held: &HeldVend) {
+        let _ = self.b.db.mark_direct_invite(&held.wrap, Some(&self.id), Some(&held.invite.inviter)).await;
+    }
+
+    /// Read the Control Plane again, for an edition the live subscription missed.
+    async fn reread_control(&mut self) {
+        let relays = self.relays();
+        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(self.m.control_streams().iter().map(|s| s.pk).collect::<Vec<_>>());
+        for event in super::query_all(&self.b.pool, &relays, filter).await {
+            if let Err(e) = self.on_control(event).await {
+                tracing::debug!(community = %self.id, error = %format!("{e:#}"), "a control edition read again didn't take");
+            }
+        }
+    }
+
+    fn log_refused(&self, inviter: &str, refused: &[(String, VendVerdict)]) {
+        for (channel, verdict) in refused {
+            tracing::warn!(community = %self.id, sender = %inviter, %channel, ?verdict, "ignoring a vended channel key");
+        }
+    }
+
+    /// Take `channels`, judged from `invite`, into the membership.
+    async fn adopt_vended(&mut self, invite: &DirectInvite, channels: Vec<BundleChannel>) {
+        if channels.is_empty() {
+            return;
+        }
+        let mut bundle = invite.bundle.clone();
+        bundle.channels = channels;
         let adopted = self.m.adopt_catch_up(&bundle);
         if adopted.is_empty() {
+            tracing::debug!(community = %self.id, sender = %invite.inviter, "a vended key the fold stands behind seats nothing: its bundle's base has moved");
             return;
         }
         tracing::info!(community = %self.id, channels = ?adopted, "adopted private channel keys from a Direct Invite");
@@ -1078,6 +1241,11 @@ impl Community {
     pub async fn revoke(&mut self, why: &str) {
         if self.status == Status::Revoked {
             return;
+        }
+        // Their wraps marked read again first: unmarked, a restart would take one
+        // for an invitation back into the community.
+        for held in std::mem::take(&mut self.held_vends) {
+            self.settle_held(&held).await;
         }
         self.status = Status::Revoked;
         self.revoked_reason = Some(why.to_owned());
@@ -1243,6 +1411,10 @@ impl Community {
                     );
                     self.b.notice(room, &note).await;
                 }
+                // Leaving: nothing held stays unmarked to be read as an invitation later.
+                for held in std::mem::take(&mut self.held_vends) {
+                    self.settle_held(&held).await;
+                }
                 let leave = concord::guestbook::leave(&self.b.bot_hex(), now_ms());
                 let _ = self.publish(&leave, Plane::Guestbook, &self.m.current_guestbook_stream(), &self.b.bot, WrapOptions::default()).await;
                 for plane in [PlaneSub::Control, PlaneSub::Guestbook, PlaneSub::Rekey, PlaneSub::Chat, PlaneSub::Live, PlaneSub::Dissolved, PlaneSub::Access] {
@@ -1283,8 +1455,16 @@ impl Community {
                         Ok(())
                     }
                 }
-                Msg::DirectInvite(invite) => {
-                    self.on_direct_invite(*invite).await;
+                Msg::DirectInvite { invite, wrap } => {
+                    self.on_direct_invite(*invite, wrap).await;
+                    Ok(())
+                }
+                Msg::ResweepControl => {
+                    self.resweep_pending = false;
+                    self.last_resweep = Some(Instant::now());
+                    if self.status != Status::Revoked && !self.held_vends.is_empty() {
+                        self.reread_control().await;
+                    }
                     Ok(())
                 }
                 Msg::Command(cmd, reply) => {
@@ -1300,6 +1480,7 @@ impl Community {
                     if self.status != Status::Revoked {
                         self.restore_bot_join().await;
                     }
+                    self.retry_held_vends().await;
                     super::to_matrix::retry_waiting(&mut self).await;
                     self.scrub_deleted();
                     // Also heals a reconcile that failed partway (e.g. a homeserver error).
@@ -1469,6 +1650,9 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         deleted: HashSet::new(),
         scrub: Arc::default(),
         relays_vetted: Default::default(),
+        held_vends: Vec::new(),
+        resweep_pending: false,
+        last_resweep: None,
         b,
     }
 }
@@ -1616,6 +1800,51 @@ pub async fn join_invited(b: Arc<Bridge>, invite: &DirectInvite) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A Grant and the key it entitles are sent together, and the key often
+    // lands first: a member's key refused as not yet entitled is held until the
+    // fold catches up; nobody else's is.
+    #[test]
+    fn holds_a_members_key_its_grant_has_not_reached_and_adopts_it_once_the_fold_has() {
+        use concord::control::FoldedChannel;
+        use concord::roles::{Overwrite, OverwriteTarget};
+        let pk = || Keys::generate().public_key().to_hex();
+        let (owner, me, member) = (pk(), pk(), pk());
+        let id = "51".repeat(32);
+        let mut folded = FoldedControl { owner: owner.clone(), ranked: true, ..Default::default() };
+        folded.roster.everyone = Some(perm::EVERYONE_DEFAULT);
+        folded.channels.insert(id.clone(), FoldedChannel { channel_id_hex: id.clone(), private: true, ..Default::default() });
+        let m = Membership::mint("Test", &owner, vec!["wss://relay.example".into()], 0);
+        let vended = vec![BundleChannel { id: id.clone(), key: "62".repeat(32), epoch: 1, name: "staff".into() }];
+        let bundle: InviteBundle = serde_json::from_value(serde_json::json!({
+            "community_id": m.community_id, "owner": m.owner, "owner_salt": m.owner_salt, "community_root": m.root,
+            "root_epoch": m.root_epoch, "control_pk": m.control_pk, "channels": vended,
+        }))
+        .unwrap();
+
+        let sorted = sort_vends(&folded, &me, &m, &owner, &vended, true);
+        assert!(sorted.adopt.is_empty() && sorted.refused.is_empty());
+        assert_eq!(holdable(&m, &folded, &bundle, &owner, sorted.wait), vended);
+        // Past the hold the same refusal is final.
+        assert_eq!(sort_vends(&folded, &me, &m, &owner, &vended, false).refused, [(id.clone(), VendVerdict::NotEntitled)]);
+        // A refusal no Grant explains never waits: a channel the fold has no record of.
+        let unknown = [BundleChannel { id: "52".repeat(32), ..vended[0].clone() }];
+        assert_eq!(sort_vends(&folded, &me, &m, &owner, &unknown, true).refused, [("52".repeat(32), VendVerdict::NoFold)]);
+
+        // Held from no bundle without the root held, from no one banned, at no epoch already held.
+        let stranger = InviteBundle { community_root: "ab".repeat(32), ..bundle.clone() };
+        assert!(holdable(&m, &folded, &stranger, &member, vended.clone()).is_empty());
+        let mut banned = folded.clone();
+        banned.banned.insert(member.clone());
+        assert!(holdable(&m, &banned, &bundle, &member, vended.clone()).is_empty());
+        let mut holding = m.clone();
+        assert_eq!(holding.adopt_catch_up(&bundle), std::slice::from_ref(&id));
+        assert!(holdable(&holding, &folded, &bundle, &owner, vended.clone()).is_empty());
+
+        // The Grant lands: adopted.
+        folded.roster.overwrites.push(Overwrite { scope: id, target: OverwriteTarget::Member(me.clone()), allow: perm::VIEW_CHANNEL, deny: 0 });
+        assert_eq!(sort_vends(&folded, &me, &m, &owner, &vended, true).adopt, vended);
+    }
 
     #[test]
     fn sub_ids_fit_relay_limits() {
