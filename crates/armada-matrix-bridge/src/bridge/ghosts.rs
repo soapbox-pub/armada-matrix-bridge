@@ -120,10 +120,7 @@ pub async fn show_nickname(c: &Community, pk: &PublicKey, room: &str) {
         None => row.as_ref().and_then(|g| g.displayname.clone()).unwrap_or_else(|| fallback_name(pk)),
     };
     let picture = match c.pictures.get(&hex) {
-        Some(picture) => super::media::picture_mxc(&c.b, picture)
-            .await
-            .inspect_err(|e| tracing::debug!(%mxid, error = %format!("{e:#}"), "couldn't show a member's community picture"))
-            .ok(),
+        Some(picture) => c.member_picture(&hex, picture).await,
         None => None,
     };
     let mut content = serde_json::json!({ "membership": "join", "displayname": name });

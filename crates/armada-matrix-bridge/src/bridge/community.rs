@@ -108,6 +108,8 @@ pub enum Msg {
     Tick,
     /// Read the Control Plane again for what a held key waits on.
     ResweepControl,
+    /// A member's picture copied again in the background, or not.
+    PictureCopied { pk: String, ok: bool },
 }
 
 #[derive(Clone)]
@@ -210,6 +212,29 @@ pub struct Community {
     held_vends: Vec<HeldVend>,
     resweep_pending: bool,
     last_resweep: Option<Instant>,
+    /// Members whose Nickname picture failed to copy, by pubkey: copied again
+    /// from the Tick, never on the way to posting a message, and shown in every
+    /// room once it lands. Shared through `&self`, as `ghosts::show_nickname` is.
+    pictures_unshown: std::sync::Mutex<HashMap<String, Unshown>>,
+}
+
+/// A member's picture that failed to copy.
+struct Unshown {
+    ox: String,
+    tries: u32,
+    next: Instant,
+    copying: bool,
+}
+
+/// How long after a member's picture failed to copy it is tried again, doubling
+/// with each failure up to [`PICTURE_RETRY_MAX`].
+const PICTURE_RETRY: Duration = Duration::from_secs(600);
+const PICTURE_RETRY_MAX: Duration = Duration::from_secs(6 * 60 * 60);
+/// Pictures copied again per Tick, at most.
+const PICTURE_RETRIES_PER_TICK: usize = 3;
+
+fn picture_retry_after(tries: u32) -> Duration {
+    PICTURE_RETRY.saturating_mul(1 << tries.saturating_sub(1).min(16)).min(PICTURE_RETRY_MAX)
 }
 
 /// How long, at most, a vended key the fold refuses as not yet entitled is held
@@ -1108,6 +1133,85 @@ impl Community {
         Ok(())
     }
 
+    /// A member's Nickname picture in the media repository, or None. A copy that
+    /// fails is noted and tried again from the Tick ([`Self::retry_pictures`]),
+    /// not fetched again for each room meanwhile.
+    pub async fn member_picture(&self, pk: &str, picture: &Picture) -> Option<String> {
+        if let Some(mxc) = super::media::picture_cached(&self.b, picture) {
+            return Some(mxc);
+        }
+        if self.unshown().get(pk).is_some_and(|u| u.ox == picture.ox) {
+            return None;
+        }
+        match super::media::picture_mxc(&self.b, picture).await {
+            Ok(mxc) => Some(mxc),
+            Err(e) => {
+                tracing::debug!(community = %self.id, member = %pk, error = %format!("{e:#}"), "couldn't show a member's community picture");
+                self.note_unshown(pk, &picture.ox);
+                None
+            }
+        }
+    }
+
+    fn unshown(&self) -> std::sync::MutexGuard<'_, HashMap<String, Unshown>> {
+        self.pictures_unshown.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_unshown(&self, pk: &str, ox: &str) {
+        let mut unshown = self.unshown();
+        let tries = unshown.get(pk).filter(|u| u.ox == ox).map_or(1, |u| u.tries + 1);
+        unshown.insert(pk.to_owned(), Unshown { ox: ox.to_owned(), tries, next: Instant::now() + picture_retry_after(tries), copying: false });
+    }
+
+    /// Copy again, in the background, the pictures that failed and are due, a few
+    /// each Tick; one another community has copied since is shown at once.
+    async fn retry_pictures(&mut self) {
+        let mut ready = Vec::new();
+        let mut copy = Vec::new();
+        {
+            let pictures = &self.pictures;
+            let b = &self.b;
+            let mut unshown = self.pictures_unshown.lock().unwrap_or_else(|e| e.into_inner());
+            // A member whose picture changed or went is shown afresh by `rename_ghosts`.
+            unshown.retain(|pk, u| pictures.get(pk).is_some_and(|p| p.ox == u.ox));
+            let now = Instant::now();
+            for (pk, u) in unshown.iter_mut().filter(|(_, u)| !u.copying && u.next <= now) {
+                let picture = pictures[pk].clone();
+                if super::media::picture_cached(b, &picture).is_some() {
+                    ready.push(pk.clone());
+                } else if copy.len() < PICTURE_RETRIES_PER_TICK {
+                    u.copying = true;
+                    copy.push((pk.clone(), picture));
+                }
+            }
+        }
+        for pk in ready {
+            self.show_picture_everywhere(&pk).await;
+        }
+        for (pk, picture) in copy {
+            let (b, id) = (self.b.clone(), self.id.clone());
+            tokio::spawn(async move {
+                let ok = super::media::picture_mxc(&b, &picture).await.is_ok();
+                if let Some(handle) = b.handle(&id).await {
+                    let _ = handle.tx.send(Msg::PictureCopied { pk, ok });
+                }
+            });
+        }
+    }
+
+    /// Show a member's picture, now copied, in every room their ghost is in.
+    async fn show_picture_everywhere(&mut self, pk: &str) {
+        self.unshown().remove(pk);
+        let Ok(key) = PublicKey::from_hex(pk) else { return };
+        let mxid = self.b.ghost_mxid(&key);
+        let rooms: Vec<String> = self.portals.values().map(|p| p.room_id.clone()).collect();
+        for room in rooms {
+            if self.b.db.is_room_member(&room, &mxid).await.unwrap_or(false) {
+                super::ghosts::show_nickname(self, &key, &room).await;
+            }
+        }
+    }
+
     async fn on_direct_invite(&mut self, invite: DirectInvite, wrap: String) {
         if self.m.excluded_at.is_some_and(|x| invite.bundle.root_epoch >= x) {
             self.rejoin(&invite).await;
@@ -1459,6 +1563,14 @@ impl Community {
                     self.on_direct_invite(*invite, wrap).await;
                     Ok(())
                 }
+                Msg::PictureCopied { pk, ok } => {
+                    if ok {
+                        self.show_picture_everywhere(&pk).await;
+                    } else if let Some(ox) = self.unshown().get(&pk).map(|u| u.ox.clone()) {
+                        self.note_unshown(&pk, &ox);
+                    }
+                    Ok(())
+                }
                 Msg::ResweepControl => {
                     self.resweep_pending = false;
                     self.last_resweep = Some(Instant::now());
@@ -1481,6 +1593,9 @@ impl Community {
                         self.restore_bot_join().await;
                     }
                     self.retry_held_vends().await;
+                    if self.status == Status::Active {
+                        self.retry_pictures().await;
+                    }
                     super::to_matrix::retry_waiting(&mut self).await;
                     self.scrub_deleted();
                     // Also heals a reconcile that failed partway (e.g. a homeserver error).
@@ -1653,6 +1768,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         held_vends: Vec::new(),
         resweep_pending: false,
         last_resweep: None,
+        pictures_unshown: Default::default(),
         b,
     }
 }
@@ -1800,6 +1916,16 @@ pub async fn join_invited(b: Arc<Bridge>, invite: &DirectInvite) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A picture that keeps failing is tried less and less often, never less than every six hours.
+    #[test]
+    fn a_picture_that_keeps_failing_is_tried_again_less_often() {
+        let minutes = |tries| picture_retry_after(tries).as_secs() / 60;
+        assert_eq!([1, 2, 3, 4].map(minutes), [10, 20, 40, 80]);
+        assert_eq!(minutes(6), 320);
+        assert_eq!(minutes(7), 360);
+        assert_eq!(minutes(u32::MAX), 360);
+    }
 
     // A Grant and the key it entitles are sent together, and the key often
     // lands first: a member's key refused as not yet entitled is held until the

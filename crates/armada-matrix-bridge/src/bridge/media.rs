@@ -165,16 +165,31 @@ pub async fn upload_picture(b: &Bridge, keys: &Keys, image: &[u8], mime: &str) -
 /// fetched from where it's served, decrypted, and matched to its `ox`, so a
 /// swapped blob fails closed (CORD-04 §10).
 pub async fn picture_mxc(b: &Bridge, picture: &Picture) -> Result<String> {
-    if let Some(mxc) = b.pictures.lock().unwrap_or_else(|e| e.into_inner()).get(&picture.ox) {
-        return Ok(mxc.clone());
+    if let Some(mxc) = picture_cached(b, picture) {
+        return Ok(mxc);
     }
     if !picture.mime.starts_with("image/") {
         bail!("a picture that isn't an image");
     }
+    tokio::time::timeout(PICTURE_BUDGET, copy_picture(b, picture)).await.map_err(|_| anyhow!("copying a picture took too long"))?
+}
+
+/// A picture already in the media repository.
+pub fn picture_cached(b: &Bridge, picture: &Picture) -> Option<String> {
+    b.pictures.lock().unwrap_or_else(|e| e.into_inner()).get(&picture.ox).cloned()
+}
+
+/// The sources of a picture tried, and the time they get between them: a member
+/// names as many fallbacks as they like, and a source that never answers would
+/// otherwise hold whoever is waiting for a minute each.
+const PICTURE_SOURCES: usize = 3;
+const PICTURE_BUDGET: Duration = Duration::from_secs(15);
+
+async fn copy_picture(b: &Bridge, picture: &Picture) -> Result<String> {
     let mut failed = anyhow!("no source");
-    for source in picture.sources() {
-        let image = match fetch(source, guestbook::PICTURE_MAX_BYTES as u64).await {
-            Ok((blob, _)) => picture.open(&blob).ok_or_else(|| anyhow!("{source}: not the picture")),
+    for source in picture.sources().take(PICTURE_SOURCES) {
+        let image = match net::safe_fetch(source, guestbook::PICTURE_MAX_BYTES as u64, PICTURE_BUDGET).await.map(|f| f.body) {
+            Ok(blob) => picture.open(&blob).ok_or_else(|| anyhow!("{source}: not the picture")),
             Err(e) => Err(e),
         };
         match image {
