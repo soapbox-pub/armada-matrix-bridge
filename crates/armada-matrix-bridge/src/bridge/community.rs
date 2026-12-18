@@ -199,6 +199,8 @@ pub struct Community {
     /// wraps in them (CORD-03 §2).
     deleted: HashSet<String>,
     scrub: Arc<Scrub>,
+    /// The relays the community names, and those of them vetted to dial.
+    relays_vetted: (Vec<String>, Vec<String>),
 }
 
 /// The bridge's own wraps in deleted Channels: being deleted, or owed a
@@ -215,9 +217,33 @@ impl Community {
     }
 
     /// The fold is the authority for relays; the invite's copy bootstraps.
+    /// The community's relays as vetted by [`Self::vet_relays`]: they come from its
+    /// invite and its owner's metadata, outside the bridge's configuration, and a
+    /// relay connection is a request to whatever host and port they name. Until a
+    /// change is vetted, those no DNS is needed to refuse are left out.
     pub fn relays(&self) -> Vec<String> {
+        let named = self.named_relays();
+        if named == self.relays_vetted.0 {
+            return self.relays_vetted.1.clone();
+        }
+        let plausible: Vec<String> = named.into_iter().filter(|r| crate::net::relay_looks_public(r)).collect();
+        if plausible.is_empty() { self.b.relays() } else { plausible }
+    }
+
+    fn named_relays(&self) -> Vec<String> {
         let from_fold = self.folded.metadata.as_ref().map(|m| m.relays.clone()).filter(|r| !r.is_empty());
         from_fold.unwrap_or_else(|| self.m.relays.clone()).iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect()
+    }
+
+    /// Vet the relays the community names, before they are dialled; nothing to do
+    /// when they haven't changed since.
+    pub async fn vet_relays(&mut self) {
+        let named = self.named_relays();
+        if named == self.relays_vetted.0 {
+            return;
+        }
+        let vetted = crate::net::filter_public_relays(&named, &self.b.relays()).await;
+        self.relays_vetted = (named, vetted);
     }
 
     pub fn channel(&self, id: &str) -> Option<&ChannelView> {
@@ -731,6 +757,7 @@ impl Community {
         self.rename_ghosts(&shown_before).await;
         self.take_staff_key().await;
         self.refresh_access(false).await;
+        self.vet_relays().await;
         self.subscribe();
         if !was_banned && self.folded.banned.contains(&self.b.bot_hex()) {
             self.revoke("The bridge was banned from this community on Armada.").await;
@@ -952,6 +979,7 @@ impl Community {
             (Some(_), None) => self.resume().await,
             _ => {}
         }
+        self.vet_relays().await;
         self.subscribe();
     }
 
@@ -1036,6 +1064,7 @@ impl Community {
         tracing::info!(community = %self.id, channels = ?adopted, "adopted private channel keys from a Direct Invite");
         self.save().await;
         self.refold();
+        self.vet_relays().await;
         self.subscribe();
         if self.status == Status::Active {
             let _ = super::portals::reconcile(self).await;
@@ -1177,6 +1206,7 @@ impl Community {
     /// Back in after being left out: say so, and bridge what was missed.
     async fn resume(&mut self) {
         self.tell_matrix("The bridge is back in this community on Armada, and bridging resumes.").await;
+        self.vet_relays().await;
         self.subscribe();
         self.catch_up().await;
         if self.status == Status::Active
@@ -1306,6 +1336,7 @@ impl Community {
                     tracing::info!(community = %self.id, "took a private channel key or its history from an access delivery");
                     self.save().await;
                     self.refold();
+                    self.vet_relays().await;
                     self.subscribe();
                     if self.status == Status::Active {
                         super::portals::reconcile(self).await?;
@@ -1437,6 +1468,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         chat_cursor: None,
         deleted: HashSet::new(),
         scrub: Arc::default(),
+        relays_vetted: Default::default(),
         b,
     }
 }
@@ -1444,6 +1476,8 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
 /// Start the actor for a stored community.
 pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Vec<PortalRow>) {
     let mut c = new_community(b.clone(), &row, m);
+    // Before `load` reads them, and again once the fold may name others.
+    c.vet_relays().await;
     // The mailbox exists before anything subscribes: what relays send while
     // the community loads waits here rather than being dropped unrouted, and
     // the pool never sends an event twice.
@@ -1460,6 +1494,7 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     if let Err(e) = c.load().await {
         tracing::error!(community = %c.id, error = %e, "failed to load community");
     }
+    c.vet_relays().await;
     // What landed while the bridge was down: a ban or Kick of the bridge
     // itself, bans and Kicks of others, and a Join of its own lost since.
     if c.status != Status::Revoked {
@@ -1505,10 +1540,9 @@ async fn vet_join(b: &Bridge, bundle: &concord::invite::InviteBundle, sender: Op
     let mut bare = bundle.clone();
     bare.channels.clear();
     let mut m = Membership::from_bundle(&bare, now_ms());
-    let mut relays: Vec<String> = m.relays.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
-    if relays.is_empty() {
-        relays = b.relays();
-    }
+    // Anyone can send the bridge a bundle, and its relays are dialled before its root is authenticated.
+    let named: Vec<String> = m.relays.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
+    let relays = crate::net::filter_public_relays(&named, &b.relays()).await;
     let control = m.control_streams();
     b.pool.register_auth_keys(&relays, control.iter().filter_map(|s| s.sk.clone().map(Keys::new)).collect());
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(control.iter().map(|s| s.pk).collect::<Vec<_>>());

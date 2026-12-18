@@ -208,6 +208,58 @@ async fn resolve_host(hostname: &str, reach: Reach) -> Option<Vec<IpAddr>> {
     Some(addresses)
 }
 
+/// Whether every address `hostname` names is public.
+pub async fn host_is_public(hostname: &str) -> bool {
+    resolve_host(hostname, Reach::Public).await.is_some()
+}
+
+/// Whether a relay URL from outside the bridge's configuration may be dialled:
+/// `ws`/`wss` to a host whose every address is public. A relay connection is a
+/// WebSocket upgrade, an HTTP GET to a host, port and path of the URL's
+/// choosing, so `ws://127.0.0.1:6379/` from an invite or a community's
+/// metadata would be a request into the bridge's own network.
+async fn relay_is_public(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else { return false };
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return false;
+    }
+    match url.host_str() {
+        Some(host) => host_is_public(host).await,
+        None => false,
+    }
+}
+
+/// Keep only the relays the bridge may dial, from a list that came from outside
+/// its configuration; `fallback` (its own relays) when none survive, so it
+/// always has somewhere to connect.
+pub async fn filter_public_relays(relays: &[String], fallback: &[String]) -> Vec<String> {
+    let mut safe = Vec::new();
+    for relay in relays {
+        if relay_is_public(relay).await {
+            safe.push(relay.clone());
+        } else {
+            tracing::warn!(%relay, "refusing to dial a relay that isn't public");
+        }
+    }
+    if safe.is_empty() { fallback.to_vec() } else { safe }
+}
+
+/// [`filter_public_relays`] without resolving anything, for where no DNS can be
+/// awaited: a relay named by a private address, `localhost` or a bare name is
+/// left out. A name that resolves privately passes until it is vetted.
+pub fn relay_looks_public(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else { return false };
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Ipv4(ip)) => !is_private_ip(ip.into()),
+        Some(Host::Ipv6(ip)) => !is_private_ip(ip.into()),
+        Some(Host::Domain(name)) => name.contains('.') && !name.eq_ignore_ascii_case("localhost") && !name.to_ascii_lowercase().ends_with(".localhost"),
+        None => false,
+    }
+}
+
 /// Parse and vet a URL that came from untrusted input.
 #[cfg(test)]
 async fn assert_safe_http_url(raw: &str) -> anyhow::Result<Url> {
@@ -649,6 +701,27 @@ mod tests {
             assert_err_contains(assert_safe_http_url(url).await, "non-public host");
         }
         assert_err_contains(assert_safe_http_url("not a url").await, "malformed");
+    }
+
+    #[tokio::test]
+    async fn keeps_only_public_relays_from_outside_the_configuration() {
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let fallback = list(&["wss://relay.configured.example"]);
+        let kept = filter_public_relays(&list(&["ws://127.0.0.1:6379/", "wss://[::1]:8080/", "wss://10.0.0.1/", "ws://localhost:7777", "wss://postgres", "https://1.1.1.1/", "not a url", "wss://1.1.1.1/", "ws://8.8.8.8:7777"]), &fallback).await;
+        assert_eq!(kept, list(&["wss://1.1.1.1/", "ws://8.8.8.8:7777"]));
+        // Nothing left to dial: the bridge's own relays.
+        assert_eq!(filter_public_relays(&list(&["ws://127.0.0.1:6379/"]), &fallback).await, fallback);
+        for (relay, looks) in [
+            ("ws://127.0.0.1:6379/", false),
+            ("wss://[::ffff:10.0.0.5]/", false),
+            ("ws://localhost:7777", false),
+            ("wss://redis", false),
+            ("https://relay.example.com", false),
+            ("wss://relay.example.com", true),
+            ("wss://1.1.1.1/", true),
+        ] {
+            assert_eq!(relay_looks_public(relay), looks, "{relay}");
+        }
     }
 
     #[tokio::test]
