@@ -205,8 +205,8 @@ pub struct Community {
     /// wraps in them (CORD-03 §2).
     deleted: HashSet<String>,
     scrub: Arc<Scrub>,
-    /// The relays the community names, and those of them vetted to dial.
-    relays_vetted: (Vec<String>, Vec<String>),
+    /// The relays the community names, as last vetted to dial.
+    relays_vetted: RelaysVetted,
     /// Vended keys the fold refused in a way a Grant still in flight explains,
     /// judged again as the fold moves (see [`VEND_HOLD`]).
     held_vends: Vec<HeldVend>,
@@ -216,6 +216,33 @@ pub struct Community {
     /// from the Tick, never on the way to posting a message, and shown in every
     /// room once it lands. Shared through `&self`, as `ghosts::show_nickname` is.
     pictures_unshown: std::sync::Mutex<HashMap<String, Unshown>>,
+}
+
+/// A community's relays as last vetted ([`Community::vet_relays`]).
+#[derive(Default)]
+struct RelaysVetted {
+    /// The list the verdict is about.
+    named: Vec<String>,
+    /// Those of them to dial, or the bridge's own.
+    dial: Vec<String>,
+    /// Vettings in a row in which a name didn't resolve, and when the last was:
+    /// asked again from the Tick, less often each time ([`RELAY_REVET`]).
+    unresolved: u32,
+    at: Option<Instant>,
+}
+
+/// How long after a relay's name failed to resolve it is looked up again,
+/// doubling each time it fails again, to about an hour.
+const RELAY_REVET: Duration = Duration::from_secs(60);
+
+impl RelaysVetted {
+    fn due(&self) -> bool {
+        self.due_at(Instant::now())
+    }
+
+    fn due_at(&self, now: Instant) -> bool {
+        self.unresolved > 0 && self.at.is_none_or(|at| now.saturating_duration_since(at) >= RELAY_REVET.saturating_mul(1 << (self.unresolved - 1).min(6)))
+    }
 }
 
 /// A member's picture that failed to copy.
@@ -312,34 +339,35 @@ impl Community {
         self.folded.metadata.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| self.m.name.clone())
     }
 
-    /// The fold is the authority for relays; the invite's copy bootstraps.
     /// The community's relays as vetted by [`Self::vet_relays`]: they come from its
     /// invite and its owner's metadata, outside the bridge's configuration, and a
-    /// relay connection is a request to whatever host and port they name. Until a
-    /// change is vetted, those no DNS is needed to refuse are left out.
+    /// relay connection is a request to whatever host and port they name. A list
+    /// not yet vetted is never dialled: the last vetted one is, else the bridge's own.
     pub fn relays(&self) -> Vec<String> {
-        let named = self.named_relays();
-        if named == self.relays_vetted.0 {
-            return self.relays_vetted.1.clone();
-        }
-        let plausible: Vec<String> = named.into_iter().filter(|r| crate::net::relay_looks_public(r)).collect();
-        if plausible.is_empty() { self.b.relays() } else { plausible }
+        if self.relays_vetted.dial.is_empty() { self.b.relays() } else { self.relays_vetted.dial.clone() }
     }
 
+    /// The fold is the authority for relays; the invite's copy bootstraps.
     fn named_relays(&self) -> Vec<String> {
         let from_fold = self.folded.metadata.as_ref().map(|m| m.relays.clone()).filter(|r| !r.is_empty());
         from_fold.unwrap_or_else(|| self.m.relays.clone()).iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect()
     }
 
     /// Vet the relays the community names, before they are dialled; nothing to do
-    /// when they haven't changed since.
+    /// when they haven't changed since, unless a name didn't resolve and is due.
     pub async fn vet_relays(&mut self) {
         let named = self.named_relays();
-        if named == self.relays_vetted.0 {
+        if named == self.relays_vetted.named && !self.relays_vetted.due() {
             return;
         }
-        let vetted = crate::net::filter_public_relays(&named, &self.b.relays()).await;
-        self.relays_vetted = (named, vetted);
+        let unresolved = if named == self.relays_vetted.named { self.relays_vetted.unresolved } else { 0 };
+        let vetted = crate::net::vet_relays(&named, &self.b.relays()).await;
+        self.relays_vetted = RelaysVetted {
+            named,
+            dial: vetted.dial,
+            unresolved: if vetted.unresolved { unresolved + 1 } else { 0 },
+            at: Some(Instant::now()),
+        };
     }
 
     pub fn channel(&self, id: &str) -> Option<&ChannelView> {
@@ -395,6 +423,7 @@ impl Community {
         }
         self.settings = self.b.db.channel_settings(&self.id).await?.into_iter().collect();
         self.refold();
+        self.vet_relays().await;
         self.take_staff_key().await;
         self.read_access_whole().await;
         self.refresh_access(true).await;
@@ -1064,6 +1093,7 @@ impl Community {
             }
             self.save().await;
             self.refold();
+            self.vet_relays().await;
             if root_moved {
                 self.reread_whole().await;
                 self.fetch_rotations().await;
@@ -1099,6 +1129,7 @@ impl Community {
             }
         }
         self.refold();
+        self.vet_relays().await;
         self.take_staff_key().await;
         self.read_access_whole().await;
         self.refresh_access(true).await;
@@ -1460,6 +1491,7 @@ impl Community {
         }
         self.save().await;
         self.refold();
+        self.vet_relays().await;
         self.reread_whole().await;
         // A Join at the new epoch, attributed to the inviter (CORD-05 §6).
         let label = invite.bundle.label.as_deref().unwrap_or("");
@@ -1591,6 +1623,13 @@ impl Community {
                     Ok(())
                 }
                 Msg::Tick => {
+                    if self.status != Status::Revoked && self.relays_vetted.due() {
+                        let before = self.relays();
+                        self.vet_relays().await;
+                        if self.relays() != before {
+                            self.subscribe();
+                        }
+                    }
                     // Retries a Join that failed to publish; nothing when one stands.
                     if self.status != Status::Revoked {
                         self.restore_bot_join().await;
@@ -1845,7 +1884,7 @@ async fn vet_join(b: &Bridge, bundle: &concord::invite::InviteBundle, sender: Op
     let mut m = Membership::from_bundle(&bare, now_ms());
     // Anyone can send the bridge a bundle, and its relays are dialled before its root is authenticated.
     let named: Vec<String> = m.relays.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
-    let relays = crate::net::filter_public_relays(&named, &b.relays()).await;
+    let relays = crate::net::vet_relays(&named, &b.relays()).await.dial;
     let control = m.control_streams();
     b.pool.register_auth_keys(&relays, control.iter().filter_map(|s| s.sk.clone().map(Keys::new)).collect());
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(control.iter().map(|s| s.pk).collect::<Vec<_>>());
@@ -1893,7 +1932,8 @@ pub async fn join(b: Arc<Bridge>, bundle: &concord::invite::InviteBundle, reques
         let _ = b.db.store_wrap(&m.community_id, "control", w).await;
     }
     let row = b.db.community(&m.community_id).await?.context("community vanished")?;
-    let c = new_community(b.clone(), &row, m);
+    let mut c = new_community(b.clone(), &row, m);
+    c.vet_relays().await;
     let attribution = bundle.creator_npub.as_deref().map(|creator| (creator, bundle.label.as_deref().unwrap_or("")));
     c.publish_bot_join(attribution).await.context("publishing the bridge's Join")?;
     spawn(b, row, c.m, vec![]).await;
@@ -1910,7 +1950,8 @@ pub async fn join_invited(b: Arc<Bridge>, invite: &DirectInvite) -> Result<()> {
         let _ = b.db.store_wrap(&m.community_id, "control", w).await;
     }
     let row = b.db.community(&m.community_id).await?.context("community vanished")?;
-    let c = new_community(b.clone(), &row, m);
+    let mut c = new_community(b.clone(), &row, m);
+    c.vet_relays().await;
     c.publish_bot_join(None).await.context("publishing the bridge's Join")?;
     spawn(b, row, c.m, vec![]).await;
     Ok(())
@@ -1973,6 +2014,19 @@ mod tests {
         // The Grant lands: adopted.
         folded.roster.overwrites.push(Overwrite { scope: id, target: OverwriteTarget::Member(me.clone()), allow: perm::VIEW_CHANNEL, deny: 0 });
         assert_eq!(sort_vends(&folded, &me, &m, &owner, &vended, true).adopt, vended);
+    }
+
+    // A relay whose name didn't resolve is looked up again from the Tick, less
+    // often each time, to about an hour; one that resolved isn't.
+    #[test]
+    fn a_relay_that_did_not_resolve_is_vetted_again_less_often() {
+        let at = Instant::now();
+        let vetted = |unresolved: u32| RelaysVetted { unresolved, at: Some(at), ..Default::default() };
+        let after = |secs: u64| at + Duration::from_secs(secs);
+        assert!(!vetted(0).due_at(after(100_000)));
+        assert!(!vetted(1).due_at(after(59)) && vetted(1).due_at(after(60)));
+        assert!(!vetted(3).due_at(after(239)) && vetted(3).due_at(after(240)));
+        assert!(!vetted(30).due_at(after(64 * 60 - 1)) && vetted(30).due_at(after(64 * 60)));
     }
 
     #[test]
