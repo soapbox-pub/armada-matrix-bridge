@@ -1009,10 +1009,12 @@ pub enum RootVerdict {
 /// epoch 0 the owner's genesis metadata edition (`vsk 0`, its `eid` the
 /// `community_id`) opens under the delivered keys; on a rotated plane,
 /// where compaction may leave no owner-signed metadata head, the
-/// Community-bound metadata head and at least one owner-signed edition do.
-/// `editions` are those opened at `m`'s current Control Plane address; an
-/// empty read defers. Bundle fields that ride in every invite and outlive
-/// removal would otherwise seat a joiner on planes an attacker controls.
+/// Community-bound metadata head, bound by that `eid` whoever signed it,
+/// and at least one owner-signed edition do (Vector
+/// `verify_owner_root_and_reconcile`). `editions` are those opened at `m`'s
+/// current Control Plane address; an empty read defers. Bundle fields that
+/// ride in every invite and outlive removal would otherwise seat a joiner
+/// on planes an attacker controls.
 pub fn authenticate_root(m: &Membership, editions: &[crate::edition::Edition]) -> RootVerdict {
     let here = m.current_control_stream().pk_hex();
     let at: Vec<&crate::edition::Edition> = editions.iter().filter(|e| e.opened.stream_pk == here).collect();
@@ -1024,8 +1026,7 @@ pub fn authenticate_root(m: &Membership, editions: &[crate::edition::Edition]) -
     let anchored = if m.root_epoch == 0 {
         at.iter().any(|e| metadata(&e) && e.author == m.owner)
     } else {
-        let bound = crate::derive::edition_binding(&cid);
-        at.iter().any(|e| metadata(&e) && e.binding == Some(bound)) && at.iter().any(|e| e.author == m.owner)
+        at.iter().any(|e| metadata(&e)) && at.iter().any(|e| e.author == m.owner)
     };
     if anchored { RootVerdict::Anchored } else { RootVerdict::Forged }
 }
@@ -1287,6 +1288,32 @@ mod anchor_tests {
         let forger = Keys::generate();
         let forged = build_metadata_edition(&m.id(), &serde_json::json!({ "name": "t" }), &EditionMeta::first(&forger.public_key().to_hex(), None)).unwrap();
         assert_eq!(authenticate_root(&m, &editions(&m, &[(&forged, &forger)])), RootVerdict::Forged);
+    }
+
+    /// `m` moved to `epoch` by a Refounding, holding its staff key.
+    fn refounded(mut m: Membership, epoch: u64) -> Membership {
+        let (root, control_root) = (random32(), random32());
+        let control_pk = control_signer_group_key(&control_root, &m.id(), epoch).pk_hex();
+        m.root_epoch = epoch;
+        m.root = to_hex(&root);
+        m.control_root = Some(to_hex(&control_root));
+        m.control_pk = Some(control_pk.clone());
+        m.held_roots = vec![HeldRoot { epoch, key: to_hex(&root), control_pk: Some(control_pk), retired_at: None, refounder: None }];
+        m
+    }
+
+    #[test]
+    fn a_rotated_root_is_taken_by_the_metadata_at_its_coordinate_and_an_owner_signed_edition() {
+        let (owner, admin) = (Keys::generate(), Keys::generate());
+        let (owner_hex, admin_hex) = (owner.public_key().to_hex(), admin.public_key().to_hex());
+        let m = refounded(Membership::mint("t", &owner_hex, vec![], 0), 2);
+        // What compaction carried: an admin's metadata head, unmarked as on the
+        // legacy Roster, and a Role the owner signed.
+        let head = build_metadata_edition(&m.id(), &serde_json::json!({ "name": "t" }), &EditionMeta::first(&admin_hex, None)).unwrap();
+        let role = crate::control::build_role_edition(&crate::roles::Role::new(&to_hex(&random32()), "r", 1, 0, crate::roles::RoleScope::Server), &EditionMeta::first(&owner_hex, None)).unwrap();
+        assert_eq!(authenticate_root(&m, &editions(&m, &[(&head, &admin), (&role, &owner)])), RootVerdict::Anchored);
+        assert_eq!(authenticate_root(&m, &editions(&m, &[(&head, &admin)])), RootVerdict::Forged, "no owner-signed edition");
+        assert_eq!(authenticate_root(&m, &editions(&m, &[(&role, &owner)])), RootVerdict::Forged, "no metadata at its coordinate");
     }
 }
 
