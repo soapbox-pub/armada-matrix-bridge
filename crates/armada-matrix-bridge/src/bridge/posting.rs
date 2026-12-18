@@ -134,7 +134,9 @@ impl Community {
         for (channel, list) in &self.access.deliveries {
             let Some(def) = self.folded.channels.get(channel).filter(|c| c.private && !c.deleted) else { continue };
             let Some(id) = concord::hex32(channel) else { continue };
-            for d in list.iter().filter(|d| d.form == "access" && d.scope_hex == *channel) {
+            // A key at or below the epoch held teaches nothing; skip it before opening it.
+            let held = self.m.private_channels.iter().find(|h| h.id.eq_ignore_ascii_case(channel)).map(|h| h.epoch);
+            for d in list.iter().filter(|d| d.form == "access" && d.scope_hex == *channel && held.is_none_or(|e| d.new_epoch > e)) {
                 let sealed = def.sealed.as_ref();
                 if !access_delivery_admits(&self.folded, sealed, channel, &me, &d.deliverer, d.new_epoch) {
                     continue;

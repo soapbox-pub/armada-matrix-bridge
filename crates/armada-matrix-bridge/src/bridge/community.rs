@@ -280,13 +280,65 @@ const RESWEEP_EVERY: Duration = Duration::from_secs(300);
 /// Invites held from one inviter at once; a newer one lets that inviter's
 /// oldest go.
 const HELD_PER_INVITER: usize = 4;
+/// Invites held at once. An inviter is any key that seals one, so past this a
+/// hold whose sender couldn't vend the key goes first, then the oldest.
+const HELD_MAX: usize = 64;
+
+/// The Control Plane is read again from this long before the oldest held invite
+/// was sent: the Grant behind a vend is sent with it, often just before.
+const RESWEEP_MARGIN: Duration = Duration::from_secs(600);
 
 /// A Direct Invite's keys held for the Grant behind them.
 struct HeldVend {
+    /// Only what adopting reads ([`slim_invite`]).
     invite: DirectInvite,
-    /// Unmarked while held, so a restart reads it from the inbox again.
+    /// Its wrap, held in the store too: a re-delivery or a restart's replay of
+    /// the inbox brings it back here, and it never reads as an invitation back.
     wrap: String,
-    until: Instant,
+    /// Unix seconds ([`hold_until`]).
+    until: u64,
+    /// Whether its sender may vend the keys now, which is the case holding is
+    /// for: such holds are kept before others when there are too many.
+    authorized: bool,
+}
+
+/// When holding the keys of `invite` ends: [`VEND_HOLD`] after it was sent,
+/// counting from no later than `now`, so a date in the future buys nothing, and
+/// a replay of the inbox after a restart doesn't start the wait over.
+fn hold_until(invite: &DirectInvite, now: u64) -> u64 {
+    invite.created_at.min(now).saturating_add(VEND_HOLD.as_secs())
+}
+
+/// What a hold keeps of an invite: the base [`Membership::adopt_catch_up`]
+/// checks, the channels held and its shelf life, not its text, its relays or
+/// fields this bridge doesn't know.
+fn slim_invite(invite: &DirectInvite, channels: Vec<BundleChannel>) -> DirectInvite {
+    let b = &invite.bundle;
+    let bundle = InviteBundle {
+        community_id: b.community_id.clone(),
+        owner: b.owner.clone(),
+        owner_salt: b.owner_salt.clone(),
+        community_root: b.community_root.clone(),
+        root_epoch: b.root_epoch,
+        control_pk: b.control_pk.clone(),
+        channels,
+        relays: Vec::new(),
+        name: String::new(),
+        icon: None,
+        description: None,
+        expires_at: b.expires_at,
+        creator_npub: None,
+        label: None,
+        extra: Default::default(),
+    };
+    DirectInvite { inviter: invite.inviter.clone(), bundle, created_at: invite.created_at, expiration: invite.expiration }
+}
+
+/// Which hold to let go for a new one when [`HELD_MAX`] are held: the oldest
+/// whose sender couldn't vend its keys, else the oldest, unless the new one's
+/// sender couldn't either; then none, and the new one isn't held.
+fn hold_to_evict(held: &[HeldVend], authorized: bool) -> Option<usize> {
+    held.iter().position(|h| !h.authorized).or(if authorized && !held.is_empty() { Some(0) } else { None })
 }
 
 /// A Direct Invite's channel keys as the fold judges them now.
@@ -296,6 +348,8 @@ struct VendSort {
     /// Refused only as a Grant still in flight would explain: not yet entitled,
     /// or a sender not yet authorized. Empty once `may_wait` is false.
     wait: Vec<BundleChannel>,
+    /// Whether a key waits on its sender's authority, not only the bridge's.
+    unauthorized: bool,
     refused: Vec<(String, VendVerdict)>,
 }
 
@@ -305,7 +359,11 @@ fn sort_vends(folded: &FoldedControl, me: &str, m: &Membership, inviter: &str, c
         let held = m.private_channels.iter().find(|h| h.id.eq_ignore_ascii_case(&ch.id)).map(|h| h.epoch);
         match judge_vend(folded, me, inviter, ch, held) {
             VendVerdict::Adopt => out.adopt.push(ch.clone()),
-            VendVerdict::NotEntitled | VendVerdict::SenderUnauthorized if may_wait => out.wait.push(ch.clone()),
+            VendVerdict::NotEntitled if may_wait => out.wait.push(ch.clone()),
+            VendVerdict::SenderUnauthorized if may_wait => {
+                out.wait.push(ch.clone());
+                out.unauthorized = true;
+            }
             verdict => out.refused.push((ch.id.clone(), verdict)),
         }
     }
@@ -1244,6 +1302,11 @@ impl Community {
     }
 
     async fn on_direct_invite(&mut self, invite: DirectInvite, wrap: String) {
+        // A revoke settled every hold; one taken after it would be held while the
+        // community reads as revoked, and a re-delivery then as an invitation back.
+        if self.status == Status::Revoked {
+            return;
+        }
         if self.m.excluded_at.is_some_and(|x| invite.bundle.root_epoch >= x) {
             self.rejoin(&invite).await;
             return;
@@ -1257,16 +1320,21 @@ impl Community {
         self.log_refused(&invite.inviter, &sorted.refused);
         let wait = holdable(&self.m, &self.folded, &invite.bundle, &invite.inviter, sorted.wait.clone());
         for ch in sorted.wait.iter().filter(|ch| !wait.iter().any(|w| w.id == ch.id)) {
-            tracing::warn!(community = %self.id, sender = %invite.inviter, channel = %ch.id, "ignoring a vended channel key the fold doesn't stand behind, from no member's bundle");
+            tracing::warn!(community = %self.id, sender = %invite.inviter, channel = %ch.id, "ignoring a vended channel key the fold doesn't stand behind: not a member's current bundle, from a banned sender, or no newer than the key held");
         }
         if !wait.is_empty() {
-            self.hold_vend(&invite, wait, wrap).await;
+            self.hold_vend(&invite, wait, !sorted.unauthorized, wrap).await;
         }
         self.adopt_vended(&invite, sorted.adopt).await;
     }
 
-    /// Hold `channels` of `invite` for the Grant behind them.
-    async fn hold_vend(&mut self, invite: &DirectInvite, channels: Vec<BundleChannel>, wrap: String) {
+    /// Hold `channels` of `invite` for the Grant behind them; `authorized` if its
+    /// sender may vend them now.
+    async fn hold_vend(&mut self, invite: &DirectInvite, channels: Vec<BundleChannel>, authorized: bool, wrap: String) {
+        let until = hold_until(invite, now_ms() / 1000);
+        if until <= now_ms() / 1000 {
+            return;
+        }
         let channels: Vec<BundleChannel> = channels
             .into_iter()
             .filter(|ch| !self.held_vends.iter().any(|h| h.invite.inviter == invite.inviter && h.invite.bundle.channels.iter().any(|c| c.id.eq_ignore_ascii_case(&ch.id) && c.epoch == ch.epoch)))
@@ -1279,14 +1347,23 @@ impl Community {
             let gone = self.held_vends.remove(theirs[0]);
             let ids: Vec<&str> = gone.invite.bundle.channels.iter().map(|c| c.id.as_str()).collect();
             tracing::warn!(community = %self.id, sender = %gone.invite.inviter, channels = ?ids, "let go of a held channel key for a newer one from the same inviter");
-            self.settle_held(&gone).await;
+            self.settle_wrap(&gone.wrap).await;
+        }
+        if self.held_vends.len() >= HELD_MAX {
+            let Some(i) = hold_to_evict(&self.held_vends, authorized) else {
+                tracing::warn!(community = %self.id, sender = %invite.inviter, "not holding a vended channel key: too many are held, from senders who may vend them");
+                return;
+            };
+            let gone = self.held_vends.remove(i);
+            tracing::warn!(community = %self.id, sender = %gone.invite.inviter, "let go of a held channel key: too many are held");
+            self.settle_wrap(&gone.wrap).await;
         }
         let ids: Vec<&str> = channels.iter().map(|c| c.id.as_str()).collect();
         tracing::info!(community = %self.id, sender = %invite.inviter, channels = ?ids, "holding a vended channel key for the Grant behind it");
-        let mut held = invite.clone();
-        held.bundle.channels = channels;
-        let _ = self.b.db.unmark_direct_invite(&wrap).await;
-        self.held_vends.push(HeldVend { invite: held, wrap, until: Instant::now() + VEND_HOLD });
+        if let Err(e) = self.b.db.hold_direct_invite(&wrap, until).await {
+            tracing::warn!(community = %self.id, error = %e, "could not note a held invite; a restart won't hold it again");
+        }
+        self.held_vends.push(HeldVend { invite: slim_invite(invite, channels), wrap, until, authorized });
         if !self.resweep_pending
             && self.last_resweep.is_none_or(|at| at.elapsed() >= RESWEEP_EVERY)
             && let Some(handle) = self.b.handle(&self.id).await
@@ -1307,33 +1384,48 @@ impl Community {
             return;
         }
         let me = self.b.bot_hex();
+        let mut settled = Vec::new();
         for held in std::mem::take(&mut self.held_vends) {
-            let live = self.status != Status::Revoked && Instant::now() < held.until && !held.invite.is_expired(now_ms());
+            // Past the hold a key the fold has come to stand behind is still taken.
+            let adoptable = self.status != Status::Revoked && !held.invite.is_expired(now_ms());
+            let live = adoptable && now_ms() / 1000 < held.until;
             let sorted = sort_vends(&self.folded, &me, &self.m, &held.invite.inviter, &held.invite.bundle.channels, live);
             self.log_refused(&held.invite.inviter, &sorted.refused);
-            if !sorted.wait.is_empty() {
-                let mut still = held.invite.clone();
-                still.bundle.channels = sorted.wait;
-                self.held_vends.push(HeldVend { invite: still, wrap: held.wrap.clone(), until: held.until });
+            // As when it was held: still a member's current bundle, from no one banned since.
+            let wait = holdable(&self.m, &self.folded, &held.invite.bundle, &held.invite.inviter, sorted.wait);
+            if wait.is_empty() {
+                settled.push(held.wrap.clone());
             } else {
-                self.settle_held(&held).await;
+                self.held_vends.push(HeldVend { invite: slim_invite(&held.invite, wait), wrap: held.wrap.clone(), until: held.until, authorized: !sorted.unauthorized });
             }
-            if live {
+            if adoptable {
                 self.adopt_vended(&held.invite, sorted.adopt).await;
             }
         }
+        for wrap in settled {
+            self.settle_wrap(&wrap).await;
+        }
     }
 
-    /// Mark a held invite's wrap read again once nothing of it waits: unmarked, a
-    /// restart would read it as new, and to a revoked community as an invitation back.
-    async fn settle_held(&self, held: &HeldVend) {
-        let _ = self.b.db.mark_direct_invite(&held.wrap, Some(&self.id), Some(&held.invite.inviter)).await;
+    /// Settle a held wrap in the store once no hold of it waits, so a restart's
+    /// replay of the inbox leaves it be.
+    async fn settle_wrap(&self, wrap: &str) {
+        if self.held_vends.iter().any(|h| h.wrap == wrap) {
+            return;
+        }
+        if let Err(e) = self.b.db.settle_direct_invite(wrap).await {
+            tracing::warn!(community = %self.id, error = %e, "could not settle a held invite");
+        }
     }
 
-    /// Read the Control Plane again, for an edition the live subscription missed.
+    /// Read the Control Plane again, for an edition the live subscription missed:
+    /// from shortly before the oldest invite held was sent (stream wraps carry
+    /// their send time; only the inbox's are backdated).
     async fn reread_control(&mut self) {
         let relays = self.relays();
-        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(self.m.control_streams().iter().map(|s| s.pk).collect::<Vec<_>>());
+        let Some(sent) = self.held_vends.iter().map(|h| h.invite.created_at).min() else { return };
+        let since = Timestamp::from_secs(sent.min(now_ms() / 1000).saturating_sub(RESWEEP_MARGIN.as_secs()));
+        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(self.m.control_streams().iter().map(|s| s.pk).collect::<Vec<_>>()).since(since);
         for event in super::query_all(&self.b.pool, &relays, filter).await {
             if let Err(e) = self.on_control(event).await {
                 tracing::debug!(community = %self.id, error = %format!("{e:#}"), "a control edition read again didn't take");
@@ -1377,10 +1469,9 @@ impl Community {
         if self.status == Status::Revoked {
             return;
         }
-        // Their wraps marked read again first: unmarked, a restart would take one
-        // for an invitation back into the community.
+        // Their wraps settled first, so nothing held outlives the community.
         for held in std::mem::take(&mut self.held_vends) {
-            self.settle_held(&held).await;
+            self.settle_wrap(&held.wrap).await;
         }
         self.status = Status::Revoked;
         self.revoked_reason = Some(why.to_owned());
@@ -1547,9 +1638,9 @@ impl Community {
                     );
                     self.b.notice(room, &note).await;
                 }
-                // Leaving: nothing held stays unmarked to be read as an invitation later.
+                // Leaving: nothing held outlives the community.
                 for held in std::mem::take(&mut self.held_vends) {
-                    self.settle_held(&held).await;
+                    self.settle_wrap(&held.wrap).await;
                 }
                 let leave = concord::guestbook::leave(&self.b.bot_hex(), now_ms());
                 let _ = self.publish(&leave, Plane::Guestbook, &self.m.current_guestbook_stream(), &self.b.bot, WrapOptions::default()).await;
@@ -2014,6 +2105,77 @@ mod tests {
         // The Grant lands: adopted.
         folded.roster.overwrites.push(Overwrite { scope: id, target: OverwriteTarget::Member(me.clone()), allow: perm::VIEW_CHANNEL, deny: 0 });
         assert_eq!(sort_vends(&folded, &me, &m, &owner, &vended, true).adopt, vended);
+    }
+
+    fn invite(m: &Membership, inviter: &str, channels: &[BundleChannel], created_at: u64) -> DirectInvite {
+        let bundle: InviteBundle = serde_json::from_value(serde_json::json!({
+            "community_id": m.community_id, "owner": m.owner, "owner_salt": m.owner_salt, "community_root": m.root,
+            "root_epoch": m.root_epoch, "control_pk": m.control_pk, "channels": channels,
+            "relays": ["wss://relay.example"], "name": "Test", "description": "a community", "label": "staff",
+            "creator_npub": "npub1x", "expires_at": 4_000_000_000_000u64, "something_new": "x".repeat(40_000),
+        }))
+        .unwrap();
+        DirectInvite { inviter: inviter.to_owned(), bundle, created_at, expiration: None }
+    }
+
+    // A hold is counted from when the invite was sent, so a restart's replay of
+    // the inbox doesn't start it over, and a date in the future buys nothing.
+    #[test]
+    fn a_hold_ends_a_day_after_its_invite_was_sent() {
+        let m = Membership::mint("Test", &Keys::generate().public_key().to_hex(), vec![], 0);
+        let day = VEND_HOLD.as_secs();
+        assert_eq!(hold_until(&invite(&m, "a", &[], 1_000_000), 1_000_500), 1_000_000 + day);
+        assert_eq!(hold_until(&invite(&m, "a", &[], 9_000_000), 1_000_500), 1_000_500 + day);
+    }
+
+    // What a hold keeps is what adopting reads, not the bundle's text, relays or unknown fields.
+    #[test]
+    fn a_hold_keeps_only_what_adopting_reads() {
+        let m = Membership::mint("Test", &Keys::generate().public_key().to_hex(), vec![], 0);
+        let id = "51".repeat(32);
+        let vended = vec![BundleChannel { id: id.clone(), key: "62".repeat(32), epoch: 1, name: "staff".into() }];
+        let full = invite(&m, "a", &vended, 1);
+        let slim = slim_invite(&full, vended.clone());
+        assert!(slim.bundle.extra.is_empty() && slim.bundle.relays.is_empty() && slim.bundle.name.is_empty());
+        assert!(slim.bundle.description.is_none() && slim.bundle.label.is_none() && slim.bundle.creator_npub.is_none());
+        assert_eq!((slim.bundle.expires_at, slim.created_at, &slim.inviter), (full.bundle.expires_at, full.created_at, &full.inviter));
+        assert!(serde_json::to_vec(&slim.bundle).unwrap().len() < 1_000);
+        assert_eq!(m.clone().adopt_catch_up(&slim.bundle), m.clone().adopt_catch_up(&full.bundle));
+        assert_eq!(m.clone().adopt_catch_up(&slim.bundle), [id]);
+    }
+
+    // Any key can seal an invite, so the holds a sender who couldn't vend the key
+    // asked for go first, and never push out one whose sender could.
+    #[test]
+    fn too_many_holds_let_a_sender_who_could_not_vend_go_first() {
+        let m = Membership::mint("Test", &Keys::generate().public_key().to_hex(), vec![], 0);
+        let held = |authorized: &[bool]| -> Vec<HeldVend> {
+            authorized.iter().map(|&authorized| HeldVend { invite: invite(&m, "a", &[], 1), wrap: String::new(), until: 2, authorized }).collect()
+        };
+        assert_eq!(hold_to_evict(&held(&[true, false, true, false]), true), Some(1));
+        assert_eq!(hold_to_evict(&held(&[true, false]), false), Some(1));
+        assert_eq!(hold_to_evict(&held(&[true, true]), true), Some(0));
+        assert_eq!(hold_to_evict(&held(&[true, true]), false), None);
+    }
+
+    #[test]
+    fn a_key_waiting_on_its_senders_authority_is_told_apart_from_one_waiting_on_the_bridges() {
+        use concord::control::FoldedChannel;
+        use concord::roles::{Overwrite, OverwriteTarget};
+        let pk = || Keys::generate().public_key().to_hex();
+        let (owner, me, stranger) = (pk(), pk(), pk());
+        let id = "51".repeat(32);
+        let mut folded = FoldedControl { owner: owner.clone(), ranked: true, ..Default::default() };
+        folded.roster.everyone = Some(perm::EVERYONE_DEFAULT);
+        folded.channels.insert(id.clone(), FoldedChannel { channel_id_hex: id.clone(), private: true, ..Default::default() });
+        let m = Membership::mint("Test", &owner, vec![], 0);
+        let vended = vec![BundleChannel { id: id.clone(), key: "62".repeat(32), epoch: 1, name: "staff".into() }];
+        // The bridge's Grant is what's missing.
+        assert!(!sort_vends(&folded, &me, &m, &owner, &vended, true).unauthorized);
+        // The bridge may view it; the sender may neither view it nor manage channels.
+        folded.roster.overwrites.push(Overwrite { scope: id, target: OverwriteTarget::Member(me.clone()), allow: perm::VIEW_CHANNEL, deny: 0 });
+        let sorted = sort_vends(&folded, &me, &m, &stranger, &vended, true);
+        assert_eq!((sorted.wait, sorted.unauthorized), (vended, true));
     }
 
     // A relay whose name didn't resolve is looked up again from the Tick, less

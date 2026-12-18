@@ -360,14 +360,20 @@ impl Bridge {
             tracing::debug!(community = %cid, "ignoring an expired Direct Invite");
             return;
         }
-        match self.db.mark_direct_invite(&event.id.to_hex(), Some(&cid), Some(&invite.inviter)).await {
-            Ok(true) => {}
+        let fresh = match self.db.mark_direct_invite(&event.id.to_hex(), Some(&cid), Some(&invite.inviter)).await {
+            Ok(crate::db::InviteMark::New) => true,
+            // Its keys are held: back to its community, which holds them, or after a restart holds them again.
+            Ok(crate::db::InviteMark::Held) => false,
             _ => return,
-        }
-        // Invited back after a revoke: start over, with fresh keys.
+        };
+        // Invited back after a revoke: start over, with fresh keys. Only by a wrap
+        // never seen before: one seen while the bridge was in is no invitation back.
         if let Ok(Some(row)) = self.db.community(&cid).await
             && row.status == "revoked"
         {
+            if !fresh {
+                return;
+            }
             self.remove_handle(&cid).await;
             if let Err(e) = self.db.delete_community(&cid).await {
                 tracing::warn!(community = %cid, error = %e, "could not clear a revoked community");
@@ -375,6 +381,9 @@ impl Bridge {
             }
         } else if let Some(handle) = self.handle(&cid).await {
             let _ = handle.tx.send(Msg::DirectInvite { invite: Box::new(invite), wrap: event.id.to_hex() });
+            return;
+        }
+        if !fresh {
             return;
         }
         // The root's anchor is read from the relays; an unanswered read defers

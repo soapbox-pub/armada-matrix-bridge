@@ -18,12 +18,22 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (4, include_str!("../migrations/0004_judged_rows.sql")),
     (5, include_str!("../migrations/0005_status_reason.sql")),
     (6, include_str!("../migrations/0006_own_wraps.sql")),
+    (7, include_str!("../migrations/0007_held_invites.sql")),
 ];
 
 #[derive(Clone)]
 pub struct Db {
     pool: Pool,
     keys: KeyRing,
+}
+
+/// What was known of a Direct Invite's wrap when it arrived ([`Db::mark_direct_invite`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InviteMark {
+    New,
+    /// Seen, and its channel keys still held for a Grant.
+    Held,
+    Seen,
 }
 
 #[derive(Clone, Debug)]
@@ -559,16 +569,36 @@ impl Db {
         Ok(())
     }
 
-    pub async fn mark_direct_invite(&self, wrap_id: &str, cid: Option<&str>, inviter: Option<&str>) -> Result<bool> {
+    /// Note a Direct Invite's wrap as seen, and say what was known of it. A wrap
+    /// taken is never forgotten (only one whose join never went through is, by
+    /// [`Self::unmark_direct_invite`]), so none seen before reads as new.
+    pub async fn mark_direct_invite(&self, wrap_id: &str, cid: Option<&str>, inviter: Option<&str>) -> Result<InviteMark> {
         let n = self
             .exec("INSERT INTO direct_invites (wrap_id, community_id, inviter) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", &[&wrap_id, &cid, &inviter])
             .await?;
-        Ok(n > 0)
+        if n > 0 {
+            return Ok(InviteMark::New);
+        }
+        let held = self.one("SELECT held_until > now() FROM direct_invites WHERE wrap_id = $1", &[&wrap_id]).await?;
+        Ok(if held.and_then(|row| row.get::<_, Option<bool>>(0)) == Some(true) { InviteMark::Held } else { InviteMark::Seen })
     }
 
     /// Forget a Direct Invite seen, so a later start takes it again.
     pub async fn unmark_direct_invite(&self, wrap_id: &str) -> Result<()> {
         self.exec("DELETE FROM direct_invites WHERE wrap_id = $1", &[&wrap_id]).await?;
+        Ok(())
+    }
+
+    /// Hold a Direct Invite's wrap until `until` (unix seconds): a re-delivery, or
+    /// a restart's replay of the inbox, takes it to its community again.
+    pub async fn hold_direct_invite(&self, wrap_id: &str, until: u64) -> Result<()> {
+        self.exec("UPDATE direct_invites SET held_until = to_timestamp($2) WHERE wrap_id = $1", &[&wrap_id, &(until as f64)]).await?;
+        Ok(())
+    }
+
+    /// Nothing of a Direct Invite's wrap waits any more.
+    pub async fn settle_direct_invite(&self, wrap_id: &str) -> Result<()> {
+        self.exec("UPDATE direct_invites SET held_until = NULL WHERE wrap_id = $1", &[&wrap_id]).await?;
         Ok(())
     }
 
