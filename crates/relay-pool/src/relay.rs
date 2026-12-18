@@ -55,6 +55,18 @@ const RESUBSCRIBE_MIN: Duration = Duration::from_secs(5);
 const RESUBSCRIBE_MAX: Duration = Duration::from_secs(600);
 /// How far before the newest seen event a resubscription starts.
 const SINCE_OVERLAP_SECS: u64 = 60;
+/// How far back NIP-59 dates a gift wrap: at most two days.
+const GIFT_WRAP_BACKDATE_SECS: u64 = 2 * 24 * 60 * 60;
+
+/// Where a re-sent REQ resumes `filter`. A filter for gift wraps addressed to
+/// someone (NIP-59: a `#p`, no `authors`) reaches back past the backdating, or a
+/// wrap sent after the bin's newest event but dated before it is never delivered.
+fn resume_from(filter: &Filter, floor: Timestamp) -> Timestamp {
+    let addressed_wraps = filter.authors.is_none()
+        && filter.kinds.as_ref().is_some_and(|k| k.contains(&Kind::GiftWrap))
+        && filter.generic_tags.keys().any(|t| t.as_char() == 'p');
+    if addressed_wraps { Timestamp::from_secs(floor.as_secs().saturating_sub(GIFT_WRAP_BACKDATE_SECS)) } else { floor }
+}
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -611,7 +623,7 @@ impl RelayTask {
             .subs
             .iter()
             .filter_map(|s| Some((s.as_str(), self.subs.get(s)?)))
-            .flat_map(|(s, sub)| sub.filters.iter().map(move |f| (s, f, floor.filter(|_| sub.live))))
+            .flat_map(|(s, sub)| sub.filters.iter().map(move |f| (s, f, floor.filter(|_| sub.live).map(|t| resume_from(f, t)))))
             .collect();
         let parts = wire::pack(wire::merge(entries));
         let bin = self.bins.get_mut(&id).expect("just read");

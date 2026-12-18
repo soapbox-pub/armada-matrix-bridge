@@ -724,3 +724,50 @@ async fn settled_queries_stop_waiting_for_a_relay_that_never_answers() {
     pool.query(&relays, vec![Filter::new()], Duration::from_millis(1500)).await;
     assert!(start.elapsed() >= Duration::from_millis(1400));
 }
+
+#[tokio::test]
+async fn a_resent_req_still_takes_a_backdated_gift_wrap() {
+    // NIP-59 dates a gift wrap up to two days back. A re-sent REQ resumes its
+    // live subscriptions from the bin's newest event, so a wrap sent after that
+    // but dated before it would never be delivered.
+    let relay = MockRelay::start(false).await;
+    let (author, bot) = (Keys::generate(), Keys::generate());
+    let now = Timestamp::now().as_secs();
+    relay.store(note(&author, 1, "recent", now));
+
+    // The pool's own key, as the bridge's is: its inbox shares a bin with the rest.
+    let (pool, mut rx) = Pool::new(bot.clone());
+    pool.subscribe("notes", &relay.urls(), vec![Filter::new().kind(Kind::TextNote)]);
+    pool.subscribe("inbox", &relay.urls(), vec![Filter::new().kind(Kind::GiftWrap).pubkey(bot.public_key())]);
+    // Both answered: their stored events are in, so a re-send resumes them.
+    let mut answered = std::collections::HashSet::new();
+    while answered.len() < 2 {
+        if let PoolEvent::Eose { sub_id, .. } = timeout(WAIT, rx.recv()).await.expect("timed out").expect("closed") {
+            answered.insert(sub_id);
+        }
+    }
+
+    // Another subscription joins the bin, which goes out again.
+    let reqs = relay.standing_reqs().len();
+    pool.subscribe("profiles", &relay.urls(), vec![Filter::new().kind(Kind::Metadata)]);
+    let deadline = Instant::now() + WAIT;
+    while relay.standing_reqs().len() == reqs {
+        assert!(Instant::now() < deadline, "the bin was never re-sent");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let wrap = EventBuilder::new(Kind::GiftWrap, "sealed")
+        .tag(Tag::public_key(bot.public_key()))
+        .custom_created_at(Timestamp::from_secs(now - 24 * 60 * 60))
+        .finalize(&Keys::generate())
+        .unwrap();
+    relay.inject(wrap.clone());
+    loop {
+        // The re-sent REQ's own EOSE may come first.
+        if let PoolEvent::Event { event, .. } = next_sub_event(&mut rx, "inbox").await {
+            assert_eq!(event.id, wrap.id);
+            break;
+        }
+    }
+}
