@@ -380,7 +380,7 @@ impl Bridge {
                 return;
             }
         } else if let Some(handle) = self.handle(&cid).await {
-            let _ = handle.tx.send(Msg::DirectInvite { invite: Box::new(invite), wrap: event.id.to_hex() });
+            let _ = handle.tx.send(Msg::DirectInvite { invite: Box::new(invite), wrap: event.id.to_hex(), held: !fresh });
             return;
         }
         if !fresh {
