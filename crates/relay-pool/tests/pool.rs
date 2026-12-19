@@ -236,6 +236,38 @@ async fn a_guarded_pool_dials_only_the_addresses_its_guard_admits() {
     assert_eq!(events.iter().map(|e| e.id).collect::<Vec<_>>(), vec![stored.id]);
 }
 
+/// A guarded pool resolves a relay's name itself, and asks the guard about an
+/// IPv6 literal's own address, unbracketed for the resolver.
+#[tokio::test]
+async fn a_guarded_pool_resolves_names_and_bare_ipv6_literals() {
+    use std::net::IpAddr;
+    use std::sync::{Arc, Mutex};
+
+    let relay = MockRelay::start(false).await;
+    let author = Keys::generate();
+    let stored = note(&author, 1, "one", 1_700_000_000);
+    relay.store(stored.clone());
+    let port = relay.url.rsplit(':').next().unwrap().to_string();
+
+    let asked = Arc::new(Mutex::new(Vec::<(String, Vec<IpAddr>)>::new()));
+    let loopback: AddressGuard = {
+        let asked = asked.clone();
+        Arc::new(move |url: &str, ips: &[IpAddr]| {
+            asked.lock().unwrap().push((url.to_owned(), ips.to_vec()));
+            ips.iter().all(|ip| ip.is_loopback())
+        })
+    };
+    let (pool, _rx) = Pool::guarded(Keys::generate(), loopback);
+    let filter = vec![Filter::new().author(author.public_key())];
+    let events = pool.query(&[format!("ws://localhost:{port}")], filter, Duration::from_secs(5)).await;
+    assert_eq!(events.iter().map(|e| e.id).collect::<Vec<_>>(), vec![stored.id]);
+    let v6 = format!("ws://[::1]:{port}");
+    let _ = pool.query(std::slice::from_ref(&v6), vec![Filter::new()], Duration::from_secs(2)).await;
+    let v6 = relay_pool::normalize_relay_url(&v6).unwrap();
+    let for_v6: Vec<Vec<IpAddr>> = asked.lock().unwrap().iter().filter(|(url, _)| *url == v6).map(|(_, ips)| ips.clone()).collect();
+    assert!(!for_v6.is_empty() && for_v6.iter().all(|ips| ips[..] == [IpAddr::from(std::net::Ipv6Addr::LOCALHOST)]), "{for_v6:?}");
+}
+
 /// A relay refusing connections (a 429, say) is retried on the backoff, not
 /// once per query: a pool that only queries had no backoff at all, and every
 /// query reconnected to a relay already refusing it.
