@@ -41,6 +41,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 
+[dev-dependencies]
+# For tests that pause the clock (tokio::time::pause).
+tokio = { version = "1", features = ["full", "test-util"] }
+
 [lints.clippy]
 # A lock taken in an `if let` or `match` scrutinee is held through its arms, so
 # taking it again there deadlocks.

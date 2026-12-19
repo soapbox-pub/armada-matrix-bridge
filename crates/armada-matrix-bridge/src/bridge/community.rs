@@ -235,6 +235,17 @@ struct RelaysVetted {
 /// doubling each time it fails again, to about an hour.
 const RELAY_REVET: Duration = Duration::from_secs(60);
 
+/// What vetting `named` again found, keeping a relay already dialled whose name
+/// merely didn't resolve this time: each connect is judged anyway
+/// (`relay_pool::Pool::guarded`), and one lookup's blip shouldn't drop it until
+/// the next vetting, up to an hour later.
+fn keep_dialled(named: &[String], mut vetted: crate::net::VettedRelays, prior: &RelaysVetted) -> crate::net::VettedRelays {
+    if named == prior.named {
+        vetted.public = named.iter().filter(|r| vetted.public.contains(r) || (vetted.unresolved.contains(r) && prior.dial.contains(r))).cloned().collect();
+    }
+    vetted
+}
+
 impl RelaysVetted {
     fn due(&self) -> bool {
         self.due_at(Instant::now())
@@ -419,12 +430,12 @@ impl Community {
             return;
         }
         let unresolved = if named == self.relays_vetted.named { self.relays_vetted.unresolved } else { 0 };
-        let vetted = crate::net::vet_relays(&named, &self.b.relays()).await;
+        let vetted = keep_dialled(&named, crate::net::vet_relays(&named, &self.b.relays()).await, &self.relays_vetted);
         self.relays_vetted = RelaysVetted {
-            named,
-            dial: vetted.dial,
-            unresolved: if vetted.unresolved { unresolved + 1 } else { 0 },
+            dial: vetted.dial(&self.b.relays()),
+            unresolved: if vetted.unresolved.is_empty() { 0 } else { unresolved + 1 },
             at: Some(Instant::now()),
+            named,
         };
     }
 
@@ -1975,7 +1986,7 @@ async fn vet_join(b: &Bridge, bundle: &concord::invite::InviteBundle, sender: Op
     let mut m = Membership::from_bundle(&bare, now_ms());
     // Anyone can send the bridge a bundle, and its relays are dialled before its root is authenticated.
     let named: Vec<String> = m.relays.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
-    let relays = crate::net::vet_relays(&named, &b.relays()).await.dial;
+    let relays = crate::net::vet_relays(&named, &b.relays()).await.dial(&b.relays());
     let control = m.control_streams();
     b.pool.register_auth_keys(&relays, control.iter().filter_map(|s| s.sk.clone().map(Keys::new)).collect());
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(control.iter().map(|s| s.pk).collect::<Vec<_>>());
@@ -2176,6 +2187,19 @@ mod tests {
         folded.roster.overwrites.push(Overwrite { scope: id, target: OverwriteTarget::Member(me.clone()), allow: perm::VIEW_CHANNEL, deny: 0 });
         let sorted = sort_vends(&folded, &me, &m, &stranger, &vended, true);
         assert_eq!((sorted.wait, sorted.unauthorized), (vended, true));
+    }
+
+    // A relay already dialled whose name merely didn't resolve this once stays
+    // dialled; one never dialled, or from a list since changed, isn't taken on trust.
+    #[test]
+    fn a_dialled_relay_survives_one_lookup_that_did_not_resolve() {
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let named = list(&["wss://a.example", "wss://b.example", "wss://c.example"]);
+        let prior = RelaysVetted { named: named.clone(), dial: list(&["wss://a.example", "wss://b.example"]), ..Default::default() };
+        let vetted = || crate::net::VettedRelays { public: list(&["wss://a.example"]), unresolved: list(&["wss://b.example", "wss://c.example"]) };
+        assert_eq!(keep_dialled(&named, vetted(), &prior).public, list(&["wss://a.example", "wss://b.example"]));
+        let changed = list(&["wss://a.example", "wss://b.example"]);
+        assert_eq!(keep_dialled(&changed, vetted(), &prior).public, list(&["wss://a.example"]));
     }
 
     // A relay whose name didn't resolve is looked up again from the Tick, less

@@ -23,6 +23,7 @@
 //! Ported from the Discord bridge's `net.rs`, which carries the history of each
 //! rule; keep the two in step.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -254,37 +255,57 @@ const RELAY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// WebSocket upgrade, an HTTP GET to a host, port and path of the URL's
 /// choosing, so `ws://127.0.0.1:6379/` from an invite or a community's
 /// metadata would be a request into the bridge's own network.
-async fn vet_relay(raw: &str) -> RelayVerdict {
+async fn vet_relay<F, Fut>(raw: &str, lookup: F) -> RelayVerdict
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Resolution>,
+{
     let Ok(url) = Url::parse(raw) else { return RelayVerdict::Refused };
     if !matches!(url.scheme(), "ws" | "wss") {
         return RelayVerdict::Refused;
     }
     let Some(host) = url.host_str() else { return RelayVerdict::Refused };
-    match tokio::time::timeout(RELAY_LOOKUP_TIMEOUT, resolve(host, Reach::Public)).await {
+    match tokio::time::timeout(RELAY_LOOKUP_TIMEOUT, lookup(host.to_owned())).await {
         Ok(Resolution::Admitted(_)) => RelayVerdict::Public,
         Ok(Resolution::Refused) => RelayVerdict::Refused,
         Ok(Resolution::Unresolved) | Err(_) => RelayVerdict::Unresolved,
     }
 }
 
-/// Relays from outside the bridge's configuration, vetted to dial.
-#[derive(Debug, PartialEq, Eq)]
+/// Relays from outside the bridge's configuration, vetted.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct VettedRelays {
-    /// Those to dial; the configured relays when none survive, so the bridge
-    /// always has somewhere to connect.
-    pub dial: Vec<String>,
-    /// Whether a name didn't resolve, so the verdict is worth asking again.
-    pub unresolved: bool,
+    /// Those that may be dialled, in the order named.
+    pub public: Vec<String>,
+    /// Those whose names didn't resolve: neither dialled nor refused, and worth
+    /// asking again.
+    pub unresolved: Vec<String>,
+}
+
+impl VettedRelays {
+    /// What to dial: those that passed, else `configured`, so the bridge always
+    /// has somewhere to connect.
+    pub fn dial(&self, configured: &[String]) -> Vec<String> {
+        if self.public.is_empty() { configured.to_vec() } else { self.public.clone() }
+    }
 }
 
 /// Vet relays a community or an invite names: one of the bridge's `configured`
 /// relays is kept as it is (the operator's own, local ones included), any other
 /// only if [`vet_relay`] passes it. Every name is looked up at once.
 pub async fn vet_relays(relays: &[String], configured: &[String]) -> VettedRelays {
+    vet_relays_with(relays, configured, |host| async move { resolve(&host, Reach::Public).await }).await
+}
+
+async fn vet_relays_with<F, Fut>(relays: &[String], configured: &[String], lookup: F) -> VettedRelays
+where
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Resolution> + Send,
+{
     let mut lookups = tokio::task::JoinSet::new();
     for (i, relay) in relays.iter().enumerate() {
-        let (relay, mine) = (relay.clone(), configured.contains(relay));
-        lookups.spawn(async move { (i, if mine { RelayVerdict::Public } else { vet_relay(&relay).await }) });
+        let (relay, mine, lookup) = (relay.clone(), configured.contains(relay), lookup.clone());
+        lookups.spawn(async move { (i, if mine { RelayVerdict::Public } else { vet_relay(&relay, lookup).await }) });
     }
     let mut verdicts = vec![RelayVerdict::Unresolved; relays.len()];
     while let Some(joined) = lookups.join_next().await {
@@ -292,18 +313,18 @@ pub async fn vet_relays(relays: &[String], configured: &[String]) -> VettedRelay
             verdicts[i] = verdict;
         }
     }
-    let mut dial = Vec::new();
+    let mut vetted = VettedRelays::default();
     for (relay, verdict) in relays.iter().zip(&verdicts) {
         match verdict {
-            RelayVerdict::Public => dial.push(relay.clone()),
+            RelayVerdict::Public => vetted.public.push(relay.clone()),
             RelayVerdict::Refused => tracing::warn!(%relay, "refusing to dial a relay that isn't public"),
-            RelayVerdict::Unresolved => tracing::info!(%relay, "a relay's name didn't resolve; vetting it again later"),
+            RelayVerdict::Unresolved => {
+                tracing::info!(%relay, "a relay's name didn't resolve; vetting it again later");
+                vetted.unresolved.push(relay.clone());
+            }
         }
     }
-    if dial.is_empty() {
-        dial = configured.to_vec();
-    }
-    VettedRelays { dial, unresolved: verdicts.contains(&RelayVerdict::Unresolved) }
+    vetted
 }
 
 /// Parse and vet a URL that came from untrusted input.
@@ -754,9 +775,9 @@ mod tests {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let configured = list(&["wss://relay.configured.example"]);
         let vetted = vet_relays(&list(&["ws://127.0.0.1:6379/", "wss://[::1]:8080/", "wss://10.0.0.1/", "wss://[::ffff:10.0.0.5]/", "ws://localhost:7777", "wss://postgres", "https://1.1.1.1/", "not a url", "wss://1.1.1.1/", "ws://8.8.8.8:7777"]), &configured).await;
-        assert_eq!(vetted, VettedRelays { dial: list(&["wss://1.1.1.1/", "ws://8.8.8.8:7777"]), unresolved: false });
+        assert_eq!(vetted, VettedRelays { public: list(&["wss://1.1.1.1/", "ws://8.8.8.8:7777"]), unresolved: vec![] });
         // Nothing left to dial: the bridge's own relays.
-        assert_eq!(vet_relays(&list(&["ws://127.0.0.1:6379/"]), &configured).await.dial, configured);
+        assert_eq!(vet_relays(&list(&["ws://127.0.0.1:6379/"]), &configured).await.dial(&configured), configured);
     }
 
     #[test]
@@ -775,17 +796,29 @@ mod tests {
     async fn keeps_a_configured_relay_a_community_names_though_it_is_local() {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let vetted = vet_relays(&list(&["ws://127.0.0.1:7777", "ws://127.0.0.1:6379/", "wss://1.1.1.1/"]), &list(&["ws://127.0.0.1:7777"])).await;
-        assert_eq!(vetted.dial, list(&["ws://127.0.0.1:7777", "wss://1.1.1.1/"]));
+        assert_eq!(vetted.public, list(&["ws://127.0.0.1:7777", "wss://1.1.1.1/"]));
     }
 
     #[tokio::test]
     async fn tells_a_name_that_did_not_resolve_from_a_refused_one() {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let configured = list(&["wss://relay.configured.example"]);
-        // `.invalid` never resolves (RFC 6761): asked again later, the bridge's own dialled meanwhile.
-        assert_eq!(vet_relays(&list(&["wss://relay.invalid"]), &configured).await, VettedRelays { dial: configured.clone(), unresolved: true });
-        assert_eq!(vet_relays(&list(&["wss://relay.invalid", "wss://1.1.1.1/"]), &configured).await, VettedRelays { dial: list(&["wss://1.1.1.1/"]), unresolved: true });
-        assert!(!vet_relays(&list(&["ws://127.0.0.1:6379/"]), &configured).await.unresolved);
+        // A resolver that has no answer for one name, nor for anything in time.
+        let lookup = |host: String| async move {
+            match host.as_str() {
+                "down.example.com" => Resolution::Unresolved,
+                "slow.example.com" => std::future::pending().await,
+                "internal.example.com" => Resolution::Refused,
+                _ => resolve(&host, Reach::Public).await,
+            }
+        };
+        let named = list(&["wss://down.example.com", "wss://internal.example.com", "wss://1.1.1.1/"]);
+        assert_eq!(vet_relays_with(&named, &configured, lookup).await, VettedRelays { public: list(&["wss://1.1.1.1/"]), unresolved: list(&["wss://down.example.com"]) });
+        // Asked again later, and the bridge's own dialled meanwhile.
+        let vetted = vet_relays_with(&list(&["wss://down.example.com"]), &configured, lookup).await;
+        assert_eq!((vetted.dial(&configured), vetted.unresolved), (configured.clone(), list(&["wss://down.example.com"])));
+        tokio::time::pause();
+        assert_eq!(vet_relays_with(&list(&["wss://slow.example.com"]), &configured, lookup).await.unresolved, list(&["wss://slow.example.com"]));
     }
 
     #[tokio::test]

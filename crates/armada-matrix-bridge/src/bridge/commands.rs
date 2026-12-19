@@ -240,7 +240,7 @@ async fn bridge(b: Arc<Bridge>, room: &str, sender: &str, link: &str) -> Result<
     let signer = PublicKey::from_hex(&link.link_signer)?;
     // The link's relays are whoever pasted it's to name.
     let named: Vec<String> = link.bootstrap_relays.iter().filter_map(|r| relay_pool::normalize_relay_url(r)).collect();
-    let mut relays = crate::net::vet_relays(&named, &b.relays()).await.dial;
+    let mut relays = crate::net::vet_relays(&named, &b.relays()).await.dial(&b.relays());
     for own in b.relays() {
         if !relays.contains(&own) {
             relays.push(own);
