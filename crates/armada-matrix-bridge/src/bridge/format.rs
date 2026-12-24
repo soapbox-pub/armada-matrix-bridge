@@ -5,13 +5,17 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use concord::drawn::{Drawn, drawn, links};
 use concord::markdown::{code_ranges, within};
 use concord::times::utc_text;
 use htmd::element_handler::{HandlerResult, Handlers};
-use htmd::{Element, HtmlToMarkdown, Node};
-use markup5ever_rcdom::NodeData;
+use html5ever::tendril::TendrilSink;
+use html5ever::{ParseOpts, parse_document};
+use htmd::{Element, HtmlToMarkdown};
+use markup5ever_rcdom::{Node, NodeData, RcDom};
 use nostr::nips::nip19::{FromBech32, Nip19Profile, ToBech32};
 use nostr::prelude::PublicKey;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, TextMergeStream, html};
@@ -309,20 +313,36 @@ fn fill_tokens(html: &str, tokens: &[Token]) -> String {
 /// to the pubkey that should be mentioned; returns `(content, mentioned pubkeys)`.
 pub fn matrix_to_armada(body: &str, html: Option<&str>, is_reply: bool, resolve: &dyn Fn(&str) -> Option<PublicKey>) -> (String, Vec<PublicKey>) {
     let mut mentioned = Vec::new();
-    let text = match html {
-        Some(html) => {
-            let html = strip_mx_reply(html);
-            let html = replace_pills(&html, resolve, &mut mentioned);
-            to_markdown(&html).unwrap_or_else(|_| body.to_owned())
-        }
-        None if is_reply => strip_reply_fallback(body),
-        None => body.to_owned(),
-    };
+    let formatted = html.and_then(|html| to_markdown(&replace_pills(&strip_mx_reply(html), resolve, &mut mentioned)));
+    let text = formatted.unwrap_or_else(|| if is_reply { strip_reply_fallback(body) } else { body.to_owned() });
     (text.trim().to_owned(), mentioned)
 }
 
-/// Matrix HTML as Armada's markdown.
-fn to_markdown(html: &str) -> std::io::Result<String> {
+/// The tree of a message's HTML, or None for one made to be costly. The parser
+/// writes a style left open anew into every block after it, so a few KB can come
+/// to gigabytes, and what reads the tree calls itself for each level.
+fn parsed(html: &str) -> Option<Rc<Node>> {
+    const TIME: Duration = Duration::from_millis(250);
+    /// As deep as the specification has a client's messages go.
+    const DEPTH: usize = 100;
+    let started = Instant::now();
+    let mut parser = parse_document(RcDom::default(), ParseOpts::default());
+    for tag in html.split_inclusive('>') {
+        parser.process(tag.into());
+        if started.elapsed() > TIME {
+            return None;
+        }
+    }
+    let root = parser.finish().document;
+    let mut level = vec![root.clone()];
+    for _ in 0..DEPTH {
+        level = level.iter().flat_map(|node| node.children.borrow().clone()).collect();
+    }
+    level.is_empty().then_some(root)
+}
+
+/// Matrix HTML as Armada's markdown, unless it can't be read.
+fn to_markdown(html: &str) -> Option<String> {
     let marked = |mark: &'static str| move |handlers: &dyn Handlers, element: Element| Some(between(mark, &handlers.walk_children(element.node).content).into());
     let md = HtmlToMarkdown::builder()
         .add_handler(vec!["del", "s", "strike"], marked("~~"))
@@ -330,8 +350,8 @@ fn to_markdown(html: &str) -> std::io::Result<String> {
         .add_handler(vec!["span"], spoiler)
         .add_handler(vec!["a"], link)
         .build()
-        .convert(html)?;
-    Ok(unescaped(&md))
+        .tree_to_markdown(&parsed(html)?);
+    Some(unescaped(&md))
 }
 
 /// `inner` with `mark` on both sides of what it says, not of the space around it.
@@ -641,6 +661,21 @@ mod tests {
         ] {
             assert_eq!(said(html), want, "{html}");
         }
+    }
+
+    #[test]
+    fn html_made_to_be_costly_is_read_as_its_plain_text() {
+        let said = |html: &str| matrix_to_armada("plain", Some(html), false, &|_| None).0;
+        assert_eq!(said(&format!("{}deep{}", "<div>".repeat(90), "</div>".repeat(90))), "deep");
+        for deep in ["<b>a", "<span data-mx-spoiler>a", "<ul><li>", "<blockquote>", "<a href=\"https://x.example\"><object>"] {
+            assert_eq!(said(&deep.repeat(60_000 / deep.len())), "plain", "{deep}");
+        }
+        // Each paragraph would hold every one of the styles.
+        let styles: String = (0..3_000).map(|i| format!("<b a={i}>")).collect();
+        let started = Instant::now();
+        assert_eq!(said(&format!("<p>{styles}</p>{}", "<p>x</p>".repeat(4_000))), "plain");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(matrix_to_armada("> <@a:hs> old\n\nplain", Some(&"<b>a".repeat(9_000)), true, &|_| None).0, "plain");
     }
 
     #[test]

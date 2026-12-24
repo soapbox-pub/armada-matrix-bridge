@@ -178,6 +178,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "htmd",
+ "html5ever 0.38.0",
  "http",
  "lru",
  "markup5ever_rcdom",
