@@ -28,10 +28,12 @@ pub const VSK_CATEGORY: &str = "15";
 pub const VSK_TENURE: &str = "16";
 pub const VSK_SYNC: &str = "17";
 pub const VSK_WRITERS: &str = "18";
+/// The Community's Emoji Set (CORD-04 §11).
+pub const VSK_EMOJI: &str = "19";
 
 /// Kinds no older client wrote: marked in every Community, so an unmarked one
 /// is refused (CORD-04 §1).
-pub const ALWAYS_MARKED_VSKS: [&str; 6] = [VSK_RANKED_ROLE, VSK_ACL, VSK_CATEGORY, VSK_TENURE, VSK_SYNC, VSK_WRITERS];
+pub const ALWAYS_MARKED_VSKS: [&str; 7] = [VSK_RANKED_ROLE, VSK_ACL, VSK_CATEGORY, VSK_TENURE, VSK_SYNC, VSK_WRITERS, VSK_EMOJI];
 
 /// The Roster's and Banlist's kinds: their heads keep their slot against
 /// another kind's edition aimed at the same coordinate (Armada `AUTHORITY_VSKS`).

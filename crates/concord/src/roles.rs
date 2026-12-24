@@ -25,8 +25,10 @@ pub mod perm {
     // 1<<7 retired (was MANAGE_INVITES).
     pub const VIEW_AUDIT_LOG: u64 = 1 << 8;
     pub const MENTION_EVERYONE: u64 = 1 << 9;
-    // Reserved: MANAGE_EMOJI = 1<<10, MANAGE_EVENTS = 1<<12.
+    /// Edit the Community's Emoji Set (CORD-04 §11).
+    pub const MANAGE_EMOJI: u64 = 1 << 10;
     pub const PIN_MESSAGES: u64 = 1 << 11;
+    // Reserved: MANAGE_EVENTS = 1<<12.
     // Channel permissions (CORD-04 §3, §8): what a member may do IN a Channel.
     pub const VIEW_CHANNEL: u64 = 1 << 13;
     pub const SEND_MESSAGES: u64 = 1 << 14;
@@ -47,12 +49,21 @@ pub mod perm {
     pub const CHANGE_NICKNAME: u64 = 1 << 29;
 
     /// Bits whose actions are Control editions; holders are staff (CORD-04 §3).
-    pub const STAFF: u64 = MANAGE_ROLES | MANAGE_CHANNELS | MANAGE_METADATA | BAN | CREATE_INVITE | PIN_MESSAGES;
+    pub const STAFF: u64 = MANAGE_ROLES | MANAGE_CHANNELS | MANAGE_METADATA | BAN | CREATE_INVITE | PIN_MESSAGES | MANAGE_EMOJI;
 
     /// Every management bit a stock Admin holds. There is no all-powerful bit,
     /// so an Admin does not inherit a permission added later.
-    pub const ADMIN_ALL: u64 =
-        MANAGE_ROLES | MANAGE_CHANNELS | MANAGE_METADATA | KICK | BAN | MANAGE_MESSAGES | CREATE_INVITE | VIEW_AUDIT_LOG | MENTION_EVERYONE | PIN_MESSAGES;
+    pub const ADMIN_ALL: u64 = MANAGE_ROLES
+        | MANAGE_CHANNELS
+        | MANAGE_METADATA
+        | KICK
+        | BAN
+        | MANAGE_MESSAGES
+        | CREATE_INVITE
+        | VIEW_AUDIT_LOG
+        | MENTION_EVERYONE
+        | PIN_MESSAGES
+        | MANAGE_EMOJI;
 
     /// The bits an overwrite may touch (CORD-04 §8): MANAGE_MESSAGES and bits 13
     /// to 26. Everything else, staff bits above all, means the same in every

@@ -788,6 +788,7 @@ dependencies = [
  "hkdf 0.12.4",
  "nostr",
  "rand 0.8.8",
+ "regex",
  "secp256k1",
  "serde",
  "serde_json",

@@ -1,9 +1,9 @@
 //! The Control Plane fold — CORD-04. Replays opened editions into current state:
 //! the owner-rooted Roster first (the legacy delegation fixpoint, or the ranked
 //! vsk-13 fold once `@everyone` stands), then every gated entity (metadata,
-//! Channels, Banlist, invite registries, pins, signals, and on the ranked Roster
-//! Categories, overwrites, syncs and Writers ledgers) judged against it. A port
-//! of Armada's `control.ts`; the comments there carry the reasoning.
+//! Channels, Banlist, invite registries, pins, the Emoji Set, signals, and on the
+//! ranked Roster Categories, overwrites, syncs and Writers ledgers) judged against
+//! it. A port of Armada's `control.ts`; the comments there carry the reasoning.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -11,14 +11,14 @@ use nostr::prelude::{Event, Keys};
 use serde_json::Value;
 
 use crate::channel_seal::{SealedChannelMeta, sanitize_channel_fields};
-use crate::derive::{banlist_locator, edition_binding, everyone_locator, grant_locator, invite_links_locator, signal_locator, sync_locator, writers_locator};
+use crate::derive::{banlist_locator, edition_binding, emoji_locator, everyone_locator, grant_locator, invite_links_locator, signal_locator, sync_locator, writers_locator};
 use crate::edition::{Citation, Edition, EditionMeta, Head, bootstrap_head, build_edition_rumor, fold_chain};
 use crate::kinds::{self, SIGNAL_PAUSE};
 use crate::rank::is_rank_key;
 use crate::roles::{BENEATH_EVERY_ROLE, MAX_ROLES_PER_COMMUNITY, MemberGrant, NAME_MAX_BYTES, Overwrite, Role, Roster, cut_name, perm};
 use crate::roster::{
-    ALWAYS_MARKED_VSKS, AUTHORITY_VSKS, SealedBy, VSK_ACL, VSK_CATEGORY, VSK_RANKED_ROLE, VSK_SYNC, VSK_TENURE, VSK_WRITERS, fold_ranked_roster, is_listed, may_swap_overwrites,
-    overwrite_authorized, overwrite_locator, parse_overwrite, parse_sync, roster_activated, seal_of,
+    ALWAYS_MARKED_VSKS, AUTHORITY_VSKS, SealedBy, VSK_ACL, VSK_CATEGORY, VSK_EMOJI, VSK_RANKED_ROLE, VSK_SYNC, VSK_TENURE, VSK_WRITERS, fold_ranked_roster, is_listed,
+    may_swap_overwrites, overwrite_authorized, overwrite_locator, parse_overwrite, parse_sync, roster_activated, seal_of,
 };
 use crate::strict;
 use crate::writers::{LEDGER_ENTRY_SKEW_MS, LEDGER_HORIZON_MS, Ledger, Spell, ledger_extends, parse_ledger};
@@ -118,6 +118,8 @@ pub struct FoldedControl {
     pub registries_by_creator: HashMap<String, Vec<String>>,
     /// Pin Lists by `pins_locator` eid: raw head content (decoding needs a channel key).
     pub pin_lists: HashMap<String, (String, String)>,
+    /// The Emoji Set (CORD-04 §11): raw head content (a pointer to the encrypted list) and its author.
+    pub emoji_set: Option<(String, String)>,
     pub signals: HashMap<String, FoldedSignal>,
     pub heads: HashMap<String, Head>,
     pub head_editions: HashMap<String, Edition>,
@@ -815,8 +817,9 @@ fn fold_once<'e>(
     }
 
     // An edition aimed at another entity's coordinate is no Channel or Category
-    // (CORD-03 §2, §4): the Community's own, `@everyone`'s, the Banlist's, or one
-    // an edition of another kind claims, signed by a holder of that kind's bit.
+    // (CORD-03 §2, §4): the Community's own, `@everyone`'s, the Banlist's, the Emoji
+    // Set's, or one an edition of another kind claims, signed by a holder of that
+    // kind's bit.
     let claim_bit = |vsk: &str| -> Option<u64> {
         Some(match vsk {
             kinds::VSK_METADATA => perm::MANAGE_METADATA,
@@ -825,11 +828,13 @@ fn fold_once<'e>(
             kinds::VSK_BANLIST => perm::BAN,
             kinds::VSK_INVITE_REGISTRY => perm::CREATE_INVITE,
             kinds::VSK_PINS => perm::PIN_MESSAGES,
+            VSK_EMOJI => perm::MANAGE_EMOJI,
             _ => return None,
         })
     };
     let taken_by = |kind: &str| -> HashSet<String> {
-        let mut out: HashSet<String> = [cid_hex.clone(), to_hex(&everyone_locator(community_id)), to_hex(&banlist_locator(community_id))].into_iter().collect();
+        let mut out: HashSet<String> =
+            [cid_hex.clone(), to_hex(&everyone_locator(community_id)), to_hex(&banlist_locator(community_id)), to_hex(&emoji_locator(community_id))].into_iter().collect();
         for (vsk, by_eid) in &by_vsk {
             let Some(bit) = claim_bit(vsk) else { continue };
             if vsk == kind {
@@ -966,6 +971,17 @@ fn fold_once<'e>(
             if let Some(head) = pick_head(&cands, &mut heads, &mut head_editions, &admit, &rank_of) {
                 pin_lists.insert(eid, (head.content.clone(), head.author.clone()));
             }
+        }
+    }
+
+    // 6b. The Emoji Set (vsk 19), gated by MANAGE_EMOJI and cited like a Pin List
+    // (CORD-04 §11); content carried verbatim, an empty set when malformed.
+    let mut emoji_set = None;
+    {
+        let admit = holders(perm::MANAGE_EMOJI);
+        let cands = candidates_of(&by_vsk, VSK_EMOJI, Some(&admit), &mut gap_held).remove(&to_hex(&emoji_locator(community_id))).unwrap_or_default();
+        if let Some(head) = pick_head(&cands, &mut heads, &mut head_editions, &admit, &rank_of) {
+            emoji_set = Some((head.content.clone(), head.author.clone()));
         }
     }
 
@@ -1149,6 +1165,7 @@ fn fold_once<'e>(
         live_invite_links,
         registries_by_creator,
         pin_lists,
+        emoji_set,
         signals,
         heads,
         head_editions,
@@ -1340,5 +1357,24 @@ mod tests {
         assert_eq!((head.version, head.hash), (1, grant_hash[&bob.public_key().to_hex()]), "Bob's Grant keeps its head");
         let bob_vac = Citation { entity_id: bob_eid, version: 1, edition_hash: head.hash };
         assert!(f.citation_satisfied(&cid, &bob.public_key().to_hex(), Some(&bob_vac)));
+    }
+
+    #[test]
+    fn no_channel_takes_the_emoji_sets_coordinate_or_one_it_claims() {
+        let mut p = Plane::new();
+        let (owner, cid) = (p.owner.clone(), p.community.id());
+        let owner_pk = owner.public_key().to_hex();
+        let meta = EditionMeta::first(&owner_pk, None);
+        let channel = serde_json::json!({ "name": "emoji", "private": false });
+        for id in [emoji_locator(&cid), [7; 32]] {
+            p.put(&build_channel_edition(&id, &channel, &meta).unwrap(), &owner);
+        }
+        // The Emoji Set's is taken before any stands there (CORD-03 §2).
+        assert_eq!(p.fold().channels.keys().cloned().collect::<Vec<_>>(), ["07".repeat(32)]);
+        let binding = edition_binding(&cid);
+        p.put(&build_edition_rumor(VSK_EMOJI, &[7; 32], "{}".into(), &EditionMeta::first(&owner_pk, None).marked(&binding)), &owner);
+        let f = p.fold();
+        assert!(f.channels.is_empty());
+        assert_eq!(f.emoji_set, None, "it stands only at its own coordinate");
     }
 }

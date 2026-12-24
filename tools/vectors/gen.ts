@@ -3,6 +3,7 @@
 //
 //   (cd tools/vectors && bun install)
 //   bun tools/vectors/gen.ts > crates/concord/tests/vectors/armada.json
+//   bun tools/vectors/text.ts > crates/concord/tests/vectors/text.json
 //
 // ARMADA points at a checkout of the Armada client (default ~/Projects/armada).
 
@@ -24,6 +25,7 @@ const invite = await lib("invite");
 const rekey = await lib("rekey");
 const guestbook = await lib("guestbook");
 const chat = await lib("chat");
+const { bytesToBase64 } = await import(`${ARMADA}/src/lib/base64.ts`);
 
 const { bytesToHex, hexToBytes } = derive;
 const h = (s: string) => hexToBytes(s);
@@ -71,6 +73,7 @@ out.derive = {
   grant_locator_alice: bytesToHex(derive.grantLocator(communityId, h(alice))),
   pins_locator: bytesToHex(derive.pinsLocator(communityId, channelId)),
   banlist_locator: bytesToHex(derive.banlistLocator(communityId)),
+  emoji_locator: bytesToHex(derive.emojiLocator(communityId)),
   invite_links_locator_owner: bytesToHex(derive.inviteLinksLocator(communityId, h(owner))),
   signal_locator_pause: bytesToHex(derive.signalLocator(communityId, "pause")),
   recipient_locator: bytesToHex(derive.recipientLocator(h(owner), h(alice), new Uint8Array(32), 1)),
@@ -129,6 +132,13 @@ await publish(control.buildChannelEdition(general, { name: "lobby", private: fal
 // Bob (no roles) tries to rename #random: must be dropped.
 await publish(control.buildChannelEdition(random, { name: "pwned", private: false }, { actorPubkey: bob, version: 2n, prevHash: version.editionHash(random, 1n, undefined, new TextEncoder().encode('{"name":"random","private":false,"custom":{"armada.order":{"position":1}}}')), createdAtSecs: 1_700_000_006 }), bobSk);
 await publish(control.buildBanlistEdition(communityId, [bob], { actorPubkey: owner, version: 1n, createdAtSecs: 1_700_000_007 }), ownerSk);
+// The Emoji Set: the owner's stands. Marked in every Community, so a newer unmarked one is refused.
+const emojiSet = (n: number) => JSON.stringify({ set: { url: `https://blossom.example/list${n}`, key: "a".repeat(64), nonce: "b".repeat(32), hash: "c".repeat(64) } });
+const emojiEid = derive.emojiLocator(communityId);
+const emojiEdition = (v: bigint, n: number, more: object) =>
+  edition.buildEditionRumor({ vsk: "19", entityId: emojiEid, version: v, content: emojiSet(n), actorPubkey: owner, createdAtSecs: 1_700_000_008, ...more });
+await publish(emojiEdition(1n, 1, { binding: derive.editionBinding(communityId) }), ownerSk);
+await publish(emojiEdition(2n, 2, { prevHash: version.markedEditionHash(emojiEid, 1n, undefined, new TextEncoder().encode(emojiSet(1)), h(owner)) }), ownerSk);
 
 const community = {
   id: communityId, idHex: bytesToHex(communityId), owner, ownerSalt, root, rootEpoch: 0n,
@@ -146,6 +156,7 @@ out.control = {
     banned: [...folded.banned],
     roles: folded.roster.roles.map((r: any) => r.roleId),
     grants: folded.roster.grants.map((g: any) => [g.member, g.roleIds]),
+    emoji_set: folded.emojiSet,
   },
 };
 
@@ -174,8 +185,8 @@ const newRoot = fill(0xbb);
 const newControlRoot = fill(0xcc);
 const newControlPk = derive.controlSignerGroupKey(newControlRoot, communityId, 1).pk;
 const prevCommit = bytesToHex(derive.epochKeyCommitment(0, root));
-const memberPlain = rekey.bytesToBase64(rekey.encodeWrappedBaseKey(1n, newRoot, h(newControlPk)));
-const staffPlain = rekey.bytesToBase64(rekey.encodeWrappedBaseKey(1n, newRoot, h(newControlPk), newControlRoot));
+const memberPlain = bytesToBase64(rekey.encodeWrappedBaseKey(1n, newRoot, h(newControlPk)));
+const staffPlain = bytesToBase64(rekey.encodeWrappedBaseKey(1n, newRoot, h(newControlPk), newControlRoot));
 const blobs = [
   { locator: rekey.myLocator(owner, alice, "0".repeat(64), 1n), wrapped: nip44Encrypt(memberPlain, getConversationKey(ownerSk, alice)) },
   { locator: rekey.myLocator(owner, owner, "0".repeat(64), 1n), wrapped: nip44Encrypt(staffPlain, getConversationKey(ownerSk, owner)) },
@@ -220,7 +231,7 @@ out.builders = {
   owner_key_grant: control.buildGrantEdition(communityId, { member: owner, roleIds: [], controlWrap: "AbC=" }, { actorPubkey: opPk, version: 1n, authority: vac, ...at }),
   registry: control.buildRegistryEdition(communityId, owner, [linkSigner], { actorPubkey: owner, version: 1n, ...at }),
   channel: control.buildChannelEdition(channelId, channelMeta, { actorPubkey: opPk, version: 1n, authority: vac, ...at }),
-  control_wrap: rekey.bytesToBase64(rekey.encodeControlWrap(3n, controlRoot)),
+  control_wrap: bytesToBase64(rekey.encodeControlWrap(3n, controlRoot)),
 };
 
 // A Direct Invite sealed by Armada to Bob, carrying a private channel key.
@@ -297,7 +308,7 @@ out.derive_v2 = {
   await put({ vsk: "0", entityId: cid, content: JSON.stringify({ name: "Ranked" }), sk: ownerSk, marked: false });
   const genRumor = await put({ vsk: "2", entityId: general, content: JSON.stringify({ name: "general", private: false }), sk: ownerSk, marked: false });
   await put({ vsk: "13", entityId: everyoneId, content: roster.everyoneToJSON(roles.EVERYONE_DEFAULT, [genHex]), sk: ownerSk });
-  await put({ vsk: "13", entityId: h(admin), content: role(admin, "Admin", "V", P.MANAGE_ROLES | P.MANAGE_CHANNELS | P.BAN | P.MANAGE_MESSAGES | P.VIEW_CHANNEL | P.SEND_MESSAGES | P.ADD_REACTIONS), sk: ownerSk });
+  await put({ vsk: "13", entityId: h(admin), content: role(admin, "Admin", "V", P.MANAGE_ROLES | P.MANAGE_CHANNELS | P.BAN | P.MANAGE_MESSAGES | P.MANAGE_EMOJI | P.VIEW_CHANNEL | P.SEND_MESSAGES | P.ADD_REACTIONS), sk: ownerSk });
   await put({ vsk: "13", entityId: h(mod), content: role(mod, "Mod", "W", P.MANAGE_MESSAGES | P.KICK, { mentionable: true, display: true }), sk: ownerSk });
   const aliceGrant = grantFromAlice();
   function grantFromAlice() {
@@ -328,6 +339,15 @@ out.derive_v2 = {
     await put({ vsk: "14", entityId: roster.overwriteLocator(cid, o), content: roster.overwriteToJSON(o), sk: sk as Uint8Array, ...(sk === aliceSk ? { authority: vacA } : {}) });
   }
   await put({ vsk: "17", entityId: derive.syncLocator(cid, rules), content: roster.syncToJSON(rulesHex, catHex), sk: aliceSk, authority: vacA });
+  // Alice's Emoji Set stands. Refused: Bob's, for want of the bit, one that cites
+  // nothing, one at another coordinate, and a Channel at the Emoji Set's.
+  const eid = derive.emojiLocator(cid);
+  await put({ vsk: "19", entityId: eid, content: emojiSet(3), sk: aliceSk, authority: vacA });
+  const nextSet = { vsk: "19", version: 2n, prevHash: version.markedEditionHash(eid, 1n, undefined, enc(emojiSet(3)), h(alice)) };
+  await put({ ...nextSet, entityId: eid, content: emojiSet(4), sk: bobSk });
+  await put({ ...nextSet, entityId: eid, content: emojiSet(5), sk: aliceSk });
+  await put({ vsk: "19", entityId: fill(0xe4), content: emojiSet(6), sk: ownerSk });
+  await put({ vsk: "2", entityId: eid, content: JSON.stringify({ name: "emoji", private: false }), sk: ownerSk });
   // The restricted Channel's ledger: writer epoch 1, minted by Alice, with a certifier.
   const writerSecret = fill(0x71);
   const certifierSk = fill(0x72);
@@ -396,6 +416,7 @@ out.derive_v2 = {
       categories: [...folded.categories.values()].map((c: any) => [c.idHex, c.name, c.position ?? null, c.deleted]),
       channels: Object.fromEntries([...folded.channels].map(([id, c]: any) => [id, { name: c.name, private: c.isPrivate, deleted: c.deleted, category: c.metadata.category ?? null, position: c.metadata.position ?? null, sealed: c.sealed !== undefined }])),
       writers: [...folded.writers.keys()],
+      emoji_set: folded.emojiSet,
       everyone_sends: Object.fromEntries(Object.entries(chans).map(([cn, id]) => [cn, roles.everyoneSends(folded.roster, id)])),
       permissions: perms,
       post_stands: writers.postStands(l, cid, { author: bob, ms: post.created_at * 1000 + 0, tags: post.tags }),

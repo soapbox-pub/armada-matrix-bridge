@@ -57,6 +57,9 @@ fn derivations_match() {
     assert_eq!(to_hex(&grant_locator(&cid, &h(&k["alice"]))), s(&d["grant_locator_alice"]));
     assert_eq!(to_hex(&pins_locator(&cid, &chan)), s(&d["pins_locator"]));
     assert_eq!(to_hex(&banlist_locator(&cid)), s(&d["banlist_locator"]));
+    assert_eq!(to_hex(&emoji_locator(&cid)), s(&d["emoji_locator"]));
+    // The spec's own vector (CORD-04 §11).
+    assert_eq!(to_hex(&emoji_locator(&[0x01; 32])), "47f2e9df5f79e6af6f5ca9d536aaacbbaa62b1c2c172239164420747c30d8383");
     assert_eq!(to_hex(&invite_links_locator(&cid, &h(&k["owner"]))), s(&d["invite_links_locator_owner"]));
     assert_eq!(to_hex(&signal_locator(&cid, "pause")), s(&d["signal_locator_pause"]));
     assert_eq!(to_hex(&recipient_locator(&h(&k["owner"]), &h(&k["alice"]), &[0; 32], 1)), s(&d["recipient_locator"]));
@@ -105,6 +108,11 @@ fn rust_wraps_round_trip() {
     assert_eq!(opened.rumor.tag_value("expiration"), Some("1700000183"));
 }
 
+/// The Emoji Set a fold holds, as `gen.ts` writes Armada's.
+fn emoji_set(folded: &concord::control::FoldedControl) -> Value {
+    folded.emoji_set.as_ref().map_or(Value::Null, |(content, author)| serde_json::json!({ "content": content, "author": author }))
+}
+
 fn membership(v: &Value) -> Membership {
     let k = &v["keys"];
     let bundle = serde_json::json!({
@@ -140,6 +148,8 @@ fn control_fold_matches_armada() {
     assert_eq!(folded.banned, banned);
     assert_eq!(folded.roster.roles.len(), 1);
     assert_eq!(folded.roster.grants.len(), 1);
+    assert_eq!(emoji_set(&folded), want["emoji_set"]);
+    assert!(folded.emoji_set.is_some());
     assert_eq!(folded.channels["0202020202020202020202020202020202020202020202020202020202020202"].position, Some(1.0));
 
     // Without the control_pk's signature, a forged wrap must be refused.
@@ -261,6 +271,8 @@ fn ranked_fold_matches_armada() {
     let got_writers: HashSet<String> = folded.writers.keys().cloned().collect();
     let want_writers: HashSet<String> = serde_json::from_value(want["writers"].clone()).unwrap();
     assert_eq!(got_writers, want_writers);
+    assert_eq!(emoji_set(&folded), want["emoji_set"]);
+    assert_eq!(folded.emoji_set.as_ref().map(|(_, author)| author.as_str()), k["alice"].as_str());
 
     for (cn, id) in r["channels"].as_object().unwrap() {
         let id = id.as_str().unwrap();

@@ -33,6 +33,7 @@ const LABEL_ACL: &str = "concord/acl";
 const LABEL_SYNC: &str = "concord/sync";
 const LABEL_WRITERS: &str = "concord/writers";
 const LABEL_EDITION_BINDING: &str = "concord/edition-binding";
+const LABEL_EMOJI: &str = "concord/emoji";
 const LABEL_WRAP_OWNER: &str = "concord/wrap-owner";
 // A.7: plain SHA-256 scopes, outside the hkdf shape.
 const LABEL_WRITER_SCOPE: &str = "concord/writer-scope";
@@ -171,6 +172,11 @@ pub fn pins_locator(community_id: &Bytes32, channel_id: &Bytes32) -> Bytes32 {
 
 pub fn banlist_locator(community_id: &Bytes32) -> Bytes32 {
     hkdf32(community_id, &build_info(LABEL_BANLIST, &ZERO32, None))
+}
+
+/// The Community's Emoji Set coordinate (CORD-04 §11).
+pub fn emoji_locator(community_id: &Bytes32) -> Bytes32 {
+    hkdf32(community_id, &build_info(LABEL_EMOJI, &ZERO32, None))
 }
 
 /// The `@everyone` Role's coordinate (CORD-04 §2); an owner edition here moves
