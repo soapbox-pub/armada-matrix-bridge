@@ -78,6 +78,8 @@ pub struct MessageRow {
     pub origin: String,
     pub thread_root: Option<String>,
     pub expires_at: Option<i64>,
+    /// When the rumor was made: the message, or on an edit's row the edit.
+    pub rumor_ms: Option<i64>,
 }
 
 #[allow(dead_code)]
@@ -371,6 +373,38 @@ impl Db {
         Ok(rows.iter().map(MessageRow::from).collect())
     }
 
+    /// The tags of an Armada post mirrored to Matrix, as its edits have left them.
+    pub async fn rumor_tags(&self, cid: &str, rumor_id: &str) -> Result<Vec<Vec<String>>> {
+        let row = self.one("SELECT tags FROM messages WHERE community_id = $1 AND rumor_id = $2 AND tags IS NOT NULL ORDER BY part LIMIT 1", &[&cid, &rumor_id]).await?;
+        Ok(row.and_then(|r| serde_json::from_value(r.get(0)).ok()).unwrap_or_default())
+    }
+
+    /// Record the event an edit of `post`, made at `ms`, became, and the tags the
+    /// post has with it. It is one more of the post's events, so that what takes
+    /// those back takes it too.
+    pub async fn insert_edit(&self, post: &MessageRow, event_id: &str, ms: u64, tags: &[Vec<String>]) -> Result<()> {
+        self.exec(
+            "WITH kept AS (UPDATE messages SET tags = $6 WHERE community_id = $1 AND rumor_id = $2)
+             INSERT INTO messages (room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at, rumor_ms, tags)
+             SELECT room_id, $4, community_id, channel_id, rumor_id,
+                    (SELECT max(part) + 1 FROM messages WHERE community_id = $1 AND rumor_id = $2),
+                    $5, author, origin, thread_root, expires_at, $7, $6
+               FROM messages WHERE room_id = $8 AND event_id = $3",
+            &[
+                &post.community_id,
+                &post.rumor_id,
+                &post.event_id,
+                &event_id,
+                &i32::from(concord::kinds::EDIT),
+                &serde_json::to_value(tags)?,
+                &(ms as i64),
+                &post.room_id,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn message_by_event(&self, room: &str, event_id: &str) -> Result<Option<MessageRow>> {
         Ok(self.one(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE room_id = $1 AND event_id = $2"), &[&room, &event_id]).await?.as_ref().map(MessageRow::from))
     }
@@ -658,7 +692,7 @@ impl Db {
 }
 
 const COMMUNITY_COLS: &str = "community_id, membership, status, approval_code, requested_by, approved_by, space_room_id, management_room, mode, bridged_role, status_reason";
-const MESSAGE_COLS: &str = "room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at";
+const MESSAGE_COLS: &str = "room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at, rumor_ms";
 const REACTION_COLS: &str = "room_id, event_id, community_id, rumor_id, target_rumor_id, author, key, origin";
 
 impl From<&Row> for CommunityRow {
@@ -693,6 +727,7 @@ impl From<&Row> for MessageRow {
             origin: r.get(8),
             thread_root: r.get(9),
             expires_at: r.get(10),
+            rumor_ms: r.get(11),
         }
     }
 }

@@ -195,8 +195,6 @@ pub struct Community {
     pub dissolved: bool,
     pub seen: lru::LruCache<String, ()>,
     pub typing_sent: HashMap<String, std::time::Instant>,
-    /// Custom emoji image URL → mxc.
-    pub emoji: HashMap<String, String>,
     /// Matrix custom emoji mxc → its Blossom URL.
     pub emoji_up: HashMap<String, String>,
     subscribed: HashMap<PlaneSub, Vec<String>>,
@@ -1928,7 +1926,6 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         dissolved: false,
         seen: lru::LruCache::new(NonZeroUsize::new(20_000).unwrap()),
         typing_sent: HashMap::new(),
-        emoji: HashMap::new(),
         emoji_up: HashMap::new(),
         subscribed: HashMap::new(),
         chat_cursor: None,

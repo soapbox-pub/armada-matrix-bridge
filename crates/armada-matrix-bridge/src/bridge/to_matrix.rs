@@ -8,9 +8,11 @@ use concord::Bytes32;
 use concord::chat;
 use concord::control::FoldedControl;
 use concord::edition::Citation;
+use concord::emoji::{attachment_imetas, with_edited_emoji};
 use concord::kinds::{self, Plane};
 use concord::media::Imeta;
 use concord::roles::perm;
+use concord::rumor::{Rumor, tag_value};
 use concord::community::ChannelView;
 use concord::judge::{Verdict, is_beyond_horizon, is_held_ahead};
 use concord::stream::{Opened, StreamKey, check_channel_binding, check_writer_binding, open_plane_wrap};
@@ -18,8 +20,8 @@ use nostr::prelude::{Event, Filter, Kind, PublicKey};
 use serde_json::{Value, json};
 
 use super::community::Community;
-use super::format::{self, Pill};
-use super::{ghosts, now_ms};
+use super::format::{self, Pill, Rendered};
+use super::{ghosts, media, now_ms};
 use crate::db::{MessageRow, PortalRow};
 use crate::matrix::As;
 
@@ -306,37 +308,49 @@ async fn pills(c: &Community, content: &str) -> HashMap<PublicKey, Pill> {
     out
 }
 
-/// A custom emoji image on Matrix, rehosted once per URL.
-async fn emoji_mxc(c: &mut Community, url: &str) -> Option<String> {
-    if let Some(m) = c.emoji.get(url) {
-        return Some(m.clone());
-    }
-    match super::media::rehost_url(&c.b, url).await {
-        Ok(m) => {
-            c.emoji.insert(url.to_owned(), m.clone());
-            Some(m)
-        }
-        Err(e) => {
-            tracing::debug!(%url, error = %e, "custom emoji not bridged");
-            None
-        }
-    }
+/// The files of a message, none of them an emoji.
+fn files(tags: &[Vec<String>]) -> Vec<Imeta> {
+    attachment_imetas(tags).into_iter().filter_map(|t| Imeta::parse(t)).collect()
 }
 
-/// NIP-30 custom emoji: `:code:` in the content with an image URL tag.
-async fn custom_emoji(c: &mut Community, rumor: &concord::rumor::Rumor) -> Vec<(String, String)> {
-    let mut out = vec![];
-    for t in rumor.tags_named("emoji") {
-        let (Some(code), Some(url)) = (t.get(1), t.get(2)) else { continue };
-        if let Some(mxc) = emoji_mxc(c, url).await {
-            out.push((code.clone(), mxc));
-        }
+/// What a message says in markdown: under its title, without the links of its
+/// files, which follow as events of their own, and with a poll's options.
+fn words(kind: u16, content: &str, tags: &[Vec<String>]) -> String {
+    let mut text = content.to_owned();
+    for file in files(tags) {
+        text = text.replace(&file.url, "");
     }
-    out
+    if let Some(subject) = tag_value(tags, "subject").filter(|s| !s.is_empty()) {
+        // A title caps at 256 bytes; a receiver cuts a longer one (CORD-03 §3).
+        let subject: String = subject.char_indices().take_while(|(i, c)| i + c.len_utf8() <= 256).map(|(_, c)| c).collect();
+        text = format!("**{subject}**\n\n{text}");
+    }
+    if kind == kinds::POLL {
+        let options = tags.iter().filter(|t| t.first().is_some_and(|n| n == "option")).filter_map(|t| t.get(2)).map(|label| format!("- {label}"));
+        text = format!("📊 **Poll:** {text}\n{}\n\n_Vote on Armada._", options.collect::<Vec<_>>().join("\n"));
+    }
+    text.trim().to_owned()
+}
+
+/// `text`, which `rumor` says, for Matrix. `tags` hold its emoji: the rumor's own,
+/// or for an edit those of the whole message.
+async fn rendered(c: &Community, rumor: &Rumor, text: &str, tags: &[Vec<String>]) -> Rendered {
+    let pills = pills(c, text).await;
+    let emoji = media::emoji_images(&c.b, tags, text).await;
+    format::armada_to_matrix(text, &rumor.tags, &pills, &emoji)
+}
+
+/// A reply to a bridged message, in its thread if it is in one.
+fn reply_to(row: &MessageRow) -> Value {
+    let reply = json!({ "event_id": row.event_id });
+    match &row.thread_root {
+        Some(root) => json!({ "rel_type": "m.thread", "event_id": root, "is_falling_back": false, "m.in_reply_to": reply }),
+        None => json!({ "m.in_reply_to": reply }),
+    }
 }
 
 /// The relation a message carries: an inline reply (`q`) or a thread (1111).
-async fn relation(c: &Community, rumor: &concord::rumor::Rumor) -> Result<(Option<Value>, Option<String>)> {
+async fn relation(c: &Community, rumor: &Rumor) -> Result<(Option<Value>, Option<String>)> {
     if let Some(root) = chat::thread_root(rumor) {
         let Some(root_row) = mapped(c, root).await? else { return Ok((None, None)) };
         let thread_root = root_row.thread_root.clone().unwrap_or(root_row.event_id.clone());
@@ -356,11 +370,7 @@ async fn relation(c: &Community, rumor: &concord::rumor::Rumor) -> Result<(Optio
     if let Some(parent) = chat::inline_reply_parent(rumor)
         && let Some(row) = mapped(c, parent).await?
     {
-        let mut rel = json!({ "m.in_reply_to": { "event_id": row.event_id } });
-        if let Some(root) = &row.thread_root {
-            rel = json!({ "rel_type": "m.thread", "event_id": root, "is_falling_back": false, "m.in_reply_to": { "event_id": row.event_id } });
-        }
-        return Ok((Some(rel), row.thread_root));
+        return Ok((Some(reply_to(&row)), row.thread_root));
     }
     Ok((None, None))
 }
@@ -372,51 +382,15 @@ async fn message(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Resu
     let (relates, thread_root) = relation(c, rumor).await?;
     let expires_at = rumor.tag_value("expiration").and_then(concord::parse_tag_decimal);
 
-    let imetas: Vec<Imeta> = rumor.tags_named("imeta").filter_map(Imeta::parse).collect();
-    let mut text = rumor.content.clone();
-    for m in &imetas {
-        text = text.replace(&m.url, "");
-    }
-    if let Some(subject) = rumor.tag_value("subject").filter(|s| !s.is_empty()) {
-        // A title caps at 256 bytes; a receiver cuts a longer one (CORD-03 §3).
-        let mut end = subject.len().min(256);
-        while !subject.is_char_boundary(end) {
-            end -= 1;
-        }
-        let subject = &subject[..end];
-        text = format!("**{subject}**\n\n{text}");
-    }
-    if rumor.kind == kinds::POLL {
-        let options: Vec<String> = rumor.tags_named("option").filter_map(|t| t.get(2)).map(|l| format!("- {l}")).collect();
-        text = format!("📊 **Poll:** {text}\n{}\n\n_Vote on Armada._", options.join("\n"));
-    }
-    let text = text.trim().to_owned();
-
+    let text = words(rumor.kind, &rumor.content, &rumor.tags);
     let mut parts: Vec<Value> = vec![];
     if !text.is_empty() {
-        let pills = pills(c, &text).await;
-        let (body, html, mut mentioned) = format::armada_to_matrix(&text, &|pk| pills.get(pk).map(|p| Pill { mxid: p.mxid.clone(), name: p.name.clone() }));
-        mentioned.extend(role_pings(c, opened).await);
-        mentioned.sort();
-        mentioned.dedup();
-        let mut html = html;
-        let emoji = custom_emoji(c, rumor).await;
-        if !emoji.is_empty() {
-            let mut h = html.unwrap_or_else(|| body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br />"));
-            for (code, mxc) in emoji {
-                h = h.replace(&format!(":{code}:"), &format!("<img data-mx-emoticon src=\"{mxc}\" alt=\":{code}:\" title=\":{code}:\" height=\"32\" />"));
-            }
-            html = Some(h);
-        }
-        let mut content = json!({ "msgtype": "m.text", "body": body, "m.mentions": { "user_ids": mentioned } });
-        if let Some(html) = html {
-            content["format"] = json!("org.matrix.custom.html");
-            content["formatted_body"] = json!(html);
-        }
-        parts.push(content);
+        let mut said = rendered(c, rumor, &text, &rumor.tags).await;
+        said.mentioned.extend(role_pings(c, opened).await);
+        parts.push(said.message());
     }
-    for m in &imetas {
-        match super::media::download_imeta(&c.b, m).await {
+    for m in files(&rumor.tags) {
+        match media::download_imeta(&c.b, &m).await {
             Ok(att) => {
                 let size = att.bytes.len();
                 let (media_key, media) = c.b.upload_for_room(&ghost, &portal.room_id, att.bytes, &att.mime, &att.name).await?;
@@ -429,7 +403,7 @@ async fn message(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Resu
                     info["duration"] = json!((d * 1000.0) as u64);
                 }
                 let mut part = json!({
-                    "msgtype": super::media::msgtype(&att.mime),
+                    "msgtype": media::msgtype(&att.mime),
                     "body": att.alt.clone().unwrap_or(att.name.clone()),
                     "filename": att.name,
                     "info": info,
@@ -484,8 +458,7 @@ async fn reaction(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Res
     let mut content = json!({ "m.relates_to": { "rel_type": "m.annotation", "event_id": row.event_id, "key": key } });
     // A custom emoji reacts with its image, as Matrix clients do (MSC4027).
     if let Some(code) = key.strip_prefix(':').and_then(|k| k.strip_suffix(':')).map(str::to_owned)
-        && let Some(url) = opened.rumor.tags_named("emoji").find(|t| t.get(1) == Some(&code)).and_then(|t| t.get(2)).cloned()
-        && let Some(mxc) = emoji_mxc(c, &url).await
+        && let Some(mxc) = media::emoji_images(&c.b, &opened.rumor.tags, &key).await.remove(&code)
     {
         content["m.relates_to"]["key"] = json!(mxc);
         content["shortcode"] = json!(key);
@@ -497,36 +470,49 @@ async fn reaction(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Res
     Ok(())
 }
 
+/// `now` in the place of the message `event_id` is.
+fn replacement(now: Value, event_id: &str) -> Value {
+    let mut content = json!({
+        "msgtype": "m.text",
+        "body": format!("* {}", now["body"].as_str().unwrap_or_default()),
+        "m.relates_to": { "rel_type": "m.replace", "event_id": event_id },
+        "m.mentions": {},
+    });
+    if let Some(html) = now["formatted_body"].as_str() {
+        content["format"] = now["format"].clone();
+        content["formatted_body"] = json!(format!("* {html}"));
+    }
+    content["m.new_content"] = now;
+    content
+}
+
 async fn edit(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Result<()> {
     let Some(target) = chat::e_target(&opened.rumor) else { return Ok(()) };
-    let Some(row) = mapped(c, target).await? else { return Ok(()) };
-    // Only the original author may edit (CORD-03 fold rule).
-    if row.author != opened.author() {
+    let rows = c.b.db.messages_by_rumor(&c.id, target).await?;
+    let (sent, edits): (Vec<_>, Vec<_>) = rows.into_iter().filter(|r| r.room_id == portal.room_id).partition(|r| r.kind != i32::from(kinds::EDIT));
+    // Only the original author may edit, and the newest edit stands (CORD-03 fold
+    // rule): one that comes late, or is read again after a restart, isn't shown.
+    let Some(post) = sent.first().filter(|r| r.author == opened.author()) else { return Ok(()) };
+    if edits.iter().any(|e| e.rumor_ms >= Some(opened.ms as i64)) {
+        return Ok(());
+    }
+    let tags = with_edited_emoji(&c.b.db.rumor_tags(&c.id, target).await?, &opened.rumor.tags, &opened.rumor.content);
+    let text = words(post.kind as u16, &opened.rumor.content, &tags);
+    // The event its text is in: its first, or for a post of files alone the one an
+    // edit added. An edit in the place of a file would be shown instead of it.
+    let said = if sent.len() > files(&tags).len() { Some(post) } else { edits.first() };
+    if said.is_none() && text.is_empty() {
         return Ok(());
     }
     let pk = PublicKey::from_hex(opened.author())?;
     let ghost = ghosts::ready(c, &pk, &portal.room_id).await?;
-    let pills = pills(c, &opened.rumor.content).await;
-    let (body, html, mentioned) = format::armada_to_matrix(&opened.rumor.content, &|pk| pills.get(pk).map(|p| Pill { mxid: p.mxid.clone(), name: p.name.clone() }));
-    let mut new_content = json!({ "msgtype": "m.text", "body": body, "m.mentions": { "user_ids": mentioned } });
-    if let Some(html) = &html {
-        new_content["format"] = json!("org.matrix.custom.html");
-        new_content["formatted_body"] = json!(html);
-    }
-    let mut content = json!({
-        "msgtype": "m.text",
-        "body": format!("* {}", new_content["body"].as_str().unwrap_or("")),
-        "m.new_content": new_content,
-        "m.relates_to": { "rel_type": "m.replace", "event_id": row.event_id },
-        "m.mentions": {},
-    });
-    if let Some(html) = html {
-        content["format"] = json!("org.matrix.custom.html");
-        content["formatted_body"] = json!(format!("* {html}"));
+    let mut content = rendered(c, &opened.rumor, &text, &tags).await.message();
+    match said {
+        Some(row) => content = replacement(content, &row.event_id),
+        None => content["m.relates_to"] = reply_to(post),
     }
     let event_id = c.b.send(&ghost, &portal.room_id, "m.room.message", &content, Some(opened.ms)).await?;
-    c.b.db.insert_message(&portal.room_id, &event_id, &c.id, &portal.channel_id, &opened.rumor.id, 0, kinds::EDIT, opened.author(), "armada", None, None).await?;
-    Ok(())
+    c.b.db.insert_edit(post, &event_id, opened.ms, &tags).await
 }
 
 async fn delete(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Result<()> {
@@ -666,6 +652,31 @@ pub async fn backfill(c: &mut Community, channel_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tag(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_message_says_its_text_without_its_files_links() {
+        let says = |kind, content: &str, tags: &[Vec<String>]| words(kind, content, tags);
+        let file = [tag(&["imeta", "url https://b.example/1", "m image/png"])];
+        assert_eq!(says(kinds::MESSAGE, "look https://b.example/2\nhttps://b.example/1", &file), "look https://b.example/2");
+        assert_eq!(says(kinds::MESSAGE, "https://b.example/1", &file), "");
+        assert_eq!(says(kinds::MESSAGE, "text", &[tag(&["subject", "Title"])]), "**Title**\n\ntext");
+        let poll = [tag(&["option", "a", "Yes"]), tag(&["option", "b", "No"])];
+        assert_eq!(says(kinds::POLL, "Well?", &poll), "📊 **Poll:** Well?\n- Yes\n- No\n\n_Vote on Armada._");
+    }
+
+    #[test]
+    fn an_edit_stands_in_the_place_of_its_message() {
+        let now = Rendered { body: "a".into(), html: Some("<b>a</b>".into()), mentioned: vec!["@b:hs".into()] }.message();
+        let content = replacement(now.clone(), "$post");
+        assert_eq!(content["m.new_content"], now);
+        assert_eq!(content["m.relates_to"], json!({ "rel_type": "m.replace", "event_id": "$post" }));
+        assert_eq!((&content["body"], &content["formatted_body"], &content["format"]), (&json!("* a"), &json!("* <b>a</b>"), &now["format"]));
+        assert_eq!(content["m.mentions"], json!({}), "it pings nobody again");
+    }
 
     // What history goes on to delete isn't shown on the way there: its author's
     // own deletion, or a moderator's of a post, in the Channel it was sent to.

@@ -235,8 +235,28 @@ fn binding<'a>(portal: &'a PortalRow, channel: &ChannelView) -> Binding<'a> {
     Binding { channel_id_hex: &portal.channel_id, epoch: channel.current().epoch }
 }
 
+/// The message a Matrix event is of. One that an edit became is still of the
+/// message edited.
 async fn row_for(c: &Community, room: &str, event_id: &str) -> Result<Option<MessageRow>> {
-    c.b.db.message_by_event(room, event_id).await
+    match c.b.db.message_by_event(room, event_id).await? {
+        Some(row) if row.kind == i32::from(kinds::EDIT) => Ok(c.b.db.messages_by_rumor(&c.id, &row.rumor_id).await?.into_iter().next()),
+        row => Ok(row),
+    }
+}
+
+/// What a message, or an edit's `m.new_content`, says on Armada, and who it
+/// mentions. `html` is its own, with the custom emoji taken out.
+fn said(c: &Community, content: &Value, html: Option<&str>, msgtype: &str, is_reply: bool) -> (String, Vec<PublicKey>) {
+    let body = content["body"].as_str().unwrap_or_default();
+    match msgtype {
+        "m.text" | "m.notice" => format::matrix_to_armada(body, html, is_reply, &|m| mention_key(c, m)),
+        "m.emote" => {
+            let (text, mentioned) = format::matrix_to_armada(body, html, is_reply, &|m| mention_key(c, m));
+            (format!("* {text}"), mentioned)
+        }
+        // A media body is a filename unless a caption was given (`filename` set).
+        _ => (content["filename"].as_str().filter(|f| *f != body).map(|_| body.to_owned()).unwrap_or_default(), vec![]),
+    }
 }
 
 async fn message(c: &mut Community, portal: &PortalRow, sender: &str, event: &Value) -> Result<()> {
@@ -254,17 +274,9 @@ async fn message(c: &mut Community, portal: &PortalRow, sender: &str, event: &Va
     let reply_to = relates["m.in_reply_to"]["event_id"].as_str();
 
     // Text, with Matrix pills turned into nostr: mentions.
-    let body = content["body"].as_str().unwrap_or_default();
     let html = (content["format"] == "org.matrix.custom.html").then(|| content["formatted_body"].as_str()).flatten();
     let (html, emoji) = emoticons(c, &keys, html).await;
-    let (mut text, mentioned) = match msgtype {
-        "m.text" | "m.notice" | "m.emote" => format::matrix_to_armada(body, html.as_deref(), reply_to.is_some(), &|m| mention_key(c, m)),
-        // A media body is a filename unless a caption was given (`filename` set).
-        _ => (content["filename"].as_str().filter(|f| *f != body).map(|_| body.to_owned()).unwrap_or_default(), vec![]),
-    };
-    if msgtype == "m.emote" {
-        text = format!("* {text}");
-    }
+    let (mut text, mentioned) = said(c, content, html.as_deref(), msgtype, reply_to.is_some());
 
     let mut extra: Vec<Vec<String>> = mentioned.iter().map(|pk| vec!["p".to_string(), pk.to_hex()]).collect();
     // `@Role` pings the Role on Armada where its author may ping it (CORD-03 §3).
@@ -351,7 +363,7 @@ async fn edit(c: &mut Community, portal: &PortalRow, sender: &str, event: &Value
     let new = &content["m.new_content"];
     let html = (new["format"] == "org.matrix.custom.html").then(|| new["formatted_body"].as_str()).flatten();
     let (html, emoji) = emoticons(c, &keys, html).await;
-    let (text, mentioned) = format::matrix_to_armada(new["body"].as_str().unwrap_or_default(), html.as_deref(), false, &|m| mention_key(c, m));
+    let (text, mentioned) = said(c, new, html.as_deref(), new["msgtype"].as_str().unwrap_or("m.text"), false);
     let mut extra: Vec<Vec<String>> = mentioned.iter().map(|pk| vec!["p".to_string(), pk.to_hex()]).collect();
     extra.extend(emoji);
     extra.push(proxy_tag(c, &portal.room_id, event["event_id"].as_str().unwrap_or_default()));

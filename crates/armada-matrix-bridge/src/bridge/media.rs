@@ -1,16 +1,20 @@
 //! Media in both directions: Blossom blobs (client-encrypted, as Armada sends
 //! them) and the Matrix media repository.
 
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use concord::emoji::{EMOJI_IMAGE_READ_MAX, EMOJI_PER_MESSAGE_MAX, SealedEmoji, read_rumor_emoji, shortcodes};
 use concord::guestbook::{self, Picture};
 use concord::media::{self, Imeta};
 use nostr::prelude::{Keys, Kind, Tag, Timestamp, UnsignedEvent};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
+use tokio::task::JoinSet;
 
 use super::Bridge;
 use crate::matrix::As;
@@ -21,6 +25,10 @@ use crate::net;
 pub async fn fetch(raw: &str, max: u64) -> Result<(Vec<u8>, Option<String>)> {
     let fetched = net::safe_fetch(raw, max, net::DEFAULT_TIMEOUT).await?;
     Ok((fetched.body, fetched.mime))
+}
+
+fn lock<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
+    cache.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Copy a public image (an avatar) into the Matrix media repository.
@@ -174,13 +182,13 @@ pub async fn picture_mxc(b: &Bridge, picture: &Picture) -> Result<String> {
     // The budget is for the sources the member names; the upload is to our own homeserver.
     let image = tokio::time::timeout(PICTURE_BUDGET, fetch_picture(picture)).await.map_err(|_| anyhow!("fetching a picture took too long"))??;
     let mxc = b.mx.upload(As::BOT, image, &picture.mime, None).await?;
-    b.pictures.lock().unwrap_or_else(|e| e.into_inner()).put(picture.ox.clone(), mxc.clone());
+    lock(&b.copies).put(picture.ox.clone(), mxc.clone());
     Ok(mxc)
 }
 
 /// A picture already in the media repository.
 pub fn picture_cached(b: &Bridge, picture: &Picture) -> Option<String> {
-    b.pictures.lock().unwrap_or_else(|e| e.into_inner()).get(&picture.ox).cloned()
+    lock(&b.copies).get(&picture.ox).cloned()
 }
 
 /// The sources of a picture tried, and the time they get between them: a member
@@ -202,6 +210,92 @@ async fn fetch_picture(picture: &Picture) -> Result<Vec<u8>> {
         }
     }
     Err(failed)
+}
+
+/// The time a message's emoji get between them to be copied, how many are at
+/// once, and how long one that failed stays text before it is asked for again: a
+/// server that is down would otherwise hold up every message naming its emoji.
+const EMOJI_BUDGET: Duration = Duration::from_secs(10);
+const EMOJI_AT_ONCE: usize = 8;
+const EMOJI_RETRY: Duration = Duration::from_secs(600);
+
+/// Where a custom emoji's image is.
+enum EmojiImage {
+    Sealed(SealedEmoji),
+    Plain(String),
+}
+
+impl EmojiImage {
+    /// What its copy is kept by ([`Bridge::copies`]).
+    fn key(&self) -> &str {
+        match self {
+            EmojiImage::Sealed(emoji) => &emoji.ox,
+            EmojiImage::Plain(url) => url,
+        }
+    }
+
+    async fn copy(&self, b: &Bridge) -> Result<String> {
+        match self {
+            EmojiImage::Plain(url) => rehost_url(b, url).await,
+            EmojiImage::Sealed(emoji) => {
+                let blob = net::safe_fetch(&emoji.url, EMOJI_IMAGE_READ_MAX as u64, EMOJI_BUDGET).await?;
+                let image = emoji.open(&blob.body).ok_or_else(|| anyhow!("not the emoji"))?;
+                b.mx.upload(As::BOT, image, &emoji.mime, None).await
+            }
+        }
+    }
+}
+
+/// The custom emoji `text` names, by shortcode, as images in the media
+/// repository: `tags` say where each is, and how to open one that is encrypted
+/// (CORD-04 §11). One that can't be had stays text.
+pub async fn emoji_images(b: &Arc<Bridge>, tags: &[Vec<String>], text: &str) -> HashMap<String, String> {
+    let emoji = read_rumor_emoji(tags);
+    let named: HashSet<&str> = shortcodes(text).into_iter().map(|(_, code)| code).collect();
+    let sealed = emoji.sealed.into_iter().map(|e| (e.shortcode.clone(), EmojiImage::Sealed(e)));
+    let plain = emoji.plain.into_iter().map(|(code, url)| (code, EmojiImage::Plain(url)));
+    let mut images = HashMap::new();
+    let mut missing = Vec::new();
+    for (code, image) in sealed.chain(plain).filter(|(code, _)| named.contains(code.as_str())).take(EMOJI_PER_MESSAGE_MAX) {
+        let copy = lock(&b.copies).get(image.key()).cloned();
+        let tried = lock(&b.emoji_tried).get(image.key()).copied();
+        if let Some(mxc) = copy {
+            images.insert(code, mxc);
+        } else if tried.is_none_or(|at| at.elapsed() > EMOJI_RETRY) {
+            missing.push((code, image));
+        }
+    }
+    let mut missing = missing.into_iter();
+    let mut copying = JoinSet::new();
+    let copied = async {
+        loop {
+            while copying.len() < EMOJI_AT_ONCE
+                && let Some((code, image)) = missing.next()
+            {
+                let b = b.clone();
+                copying.spawn(async move { copy_emoji(&b, &image).await.map(|mxc| (code, mxc)) });
+            }
+            let Some(done) = copying.join_next().await else { break };
+            images.extend(done.ok().flatten());
+        }
+    };
+    let _ = tokio::time::timeout(EMOJI_BUDGET, copied).await;
+    images
+}
+
+async fn copy_emoji(b: &Bridge, image: &EmojiImage) -> Option<String> {
+    // Before asking, so that one cut off when the time is up counts as tried.
+    lock(&b.emoji_tried).put(image.key().to_owned(), Instant::now());
+    match image.copy(b).await {
+        Ok(mxc) => {
+            lock(&b.copies).put(image.key().to_owned(), mxc.clone());
+            Some(mxc)
+        }
+        Err(e) => {
+            tracing::debug!(emoji = %image.key(), error = %format!("{e:#}"), "custom emoji not bridged");
+            None
+        }
+    }
 }
 
 /// The Matrix msgtype for a MIME type.

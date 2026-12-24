@@ -2,9 +2,8 @@
 
 A Matrix appservice that bridges [Armada](https://armada.buzz) communities to
 Matrix. Armada runs on [Concord](https://github.com/concord-protocol/concord):
-serverless, end-to-end encrypted communities on Nostr. This bridge joins a
-community as a member and bridges its channels to Matrix rooms, in one of two
-ways:
+end-to-end encrypted communities on Nostr. This bridge joins a community as a
+member and bridges its channels to Matrix rooms, in one of two ways:
 
 - **Linked rooms (the usual way).** You keep your existing Matrix room and
   link it to one Armada channel, like most Matrix bridges' "plumbed" rooms.
@@ -43,13 +42,15 @@ Either way:
 
 | Armada | Matrix |
 |---|---|
-| Message (kind 9), markdown, `nostr:` mentions | `m.text` with HTML and pills |
+| Message (kind 9), markdown, spoilers, `nostr:` mentions | `m.text` with HTML and pills |
+| Shared time (a `time` tag or `<t:…>`) | The moment in UTC, as text |
 | Role mention (`@Role` and a `role` tag) | `@Role` text that pings the Matrix users holding the Role; `@Role` written on Matrix pings it on Armada where its writer may |
 | Inline reply (NIP-C7 `q`) | Reply |
 | Thread reply (kind 1111) | Thread |
 | Attachment (NIP-92 `imeta`, client-encrypted) | `m.image` / `m.video` / `m.audio` / `m.file` (encrypted in encrypted rooms) |
-| Reaction (kind 7), custom emoji (NIP-30) | `m.reaction`, inline emoticons, image reactions (MSC4027) |
-| Edit (kind 3302) | `m.replace` |
+| Custom emoji: a community's own, which are encrypted (CORD-04 §11), or public (NIP-30) | Inline emoticons, copied to the homeserver; one from Matrix is public on Armada |
+| Reaction (kind 7) | `m.reaction`, with a custom emoji's image (MSC4027) |
+| Edit (kind 3302) | `m.replace`; text added to a message that was only files is a reply to them |
 | Delete (kind 5), by the author or a moderator | Redaction |
 | Typing (kind 23311) | Typing |
 | Poll (kind 1068) | Text summary |

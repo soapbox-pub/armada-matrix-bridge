@@ -3,6 +3,8 @@
 //
 //   bun tools/armada-sim/sim.ts create "Test Community"   # owner mints a community + invite link
 //   bun tools/armada-sim/sim.ts say general "hello"       # post as the owner (or --as alice)
+//   bun tools/armada-sim/sim.ts say general "hi" --kind 3302 --tags '[["e","<id>"]]'
+//                                                         # any chat rumor: here an edit of <id>
 //   bun tools/armada-sim/sim.ts tail 30                   # print decrypted chat for 30 s
 //   bun tools/armada-sim/sim.ts channel random            # add a channel
 //   bun tools/armada-sim/sim.ts invite-bot <hex pubkey>   # Direct Invite someone (the bridge)
@@ -187,9 +189,13 @@ if (cmd === "create") {
   if (replyIdx > 0) tags.push(["q", process.argv[replyIdx + 1], "", process.argv[replyIdx + 2] ?? ""]);
   const imetaIdx = process.argv.indexOf("--imeta");
   if (imetaIdx > 0) tags.push(JSON.parse(process.argv[imetaIdx + 1]));
+  const tagsIdx = process.argv.indexOf("--tags");
+  if (tagsIdx > 0) tags.push(...JSON.parse(process.argv[tagsIdx + 1]));
+  const kindIdx = process.argv.indexOf("--kind");
   const threadIdx = process.argv.indexOf("--thread");
   if (threadIdx > 0) tags.push(["K", "9"], ["E", process.argv[threadIdx + 1], "", process.argv[threadIdx + 2]], ["P", process.argv[threadIdx + 2]], ["k", "9"], ["e", process.argv[threadIdx + 1], "", process.argv[threadIdx + 2]], ["p", process.argv[threadIdx + 2]]);
-  const rumor = stream.buildRumor({ kind: threadIdx > 0 ? 1111 : 9, content: args[1], tags, pubkey: getPublicKey(sk), ms: Date.now() });
+  const kind = kindIdx > 0 ? Number(process.argv[kindIdx + 1]) : threadIdx > 0 ? 1111 : 9;
+  const rumor = stream.buildRumor({ kind, content: args[1], tags, pubkey: getPublicKey(sk), ms: Date.now() });
   await publishAll(rs, await stream.wrapSeal(await stream.sealRumor(rumor, 20013, group, signer(sk)), group));
   console.log(rumor.id);
   process.exit(0);
@@ -214,6 +220,6 @@ if (cmd === "create") {
   }
   setTimeout(() => process.exit(0), Number(args[0] ?? 20) * 1000);
 } else {
-  console.error("usage: create <name> | channel <name> | invite-bot <hex> | say <channel> <text> [--as alice] [--reply <id> <author>] | tail <secs> [lookback]");
+  console.error("usage: create <name> | channel <name> | invite-bot <hex> | say <channel> <text> [--as alice] [--reply <id> <author>] [--kind <n>] [--tags <json>] | tail <secs> [lookback]");
   process.exit(1);
 }

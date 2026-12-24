@@ -20,6 +20,8 @@ hkdf.workspace = true
 htmd = "0.5"
 http = "1"
 lru = "0.18"
+# The tree `htmd` converts, to read a link's text from: its version, not ours.
+markup5ever_rcdom = "0.38"
 matrix-sdk-crypto = { version = "0.19.1", default-features = false, features = ["automatic-room-key-forwarding"] }
 matrix-sdk-sqlite = { version = "0.19.1", default-features = false, features = ["crypto-store", "bundled"] }
 nostr.workspace = true

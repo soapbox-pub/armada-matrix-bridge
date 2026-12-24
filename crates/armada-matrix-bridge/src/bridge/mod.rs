@@ -51,9 +51,17 @@ pub struct Bridge {
     typing: tokio::sync::Mutex<HashMap<String, HashSet<String>>>,
     pub crypto: Option<crate::matrix::e2ee::Crypto>,
     encrypted_rooms: RwLock<HashSet<String>>,
-    /// A Nickname picture's `ox` → its decrypted copy in the media repository.
-    pub pictures: std::sync::Mutex<lru::LruCache<String, String>>,
+    /// What the bridge has copied into the media repository → its mxc: a
+    /// decrypted image by its `ox`, one served in the clear by its URL.
+    pub copies: std::sync::Mutex<lru::LruCache<String, String>>,
+    /// When an emoji's image was last asked for, kept while there is no copy.
+    pub emoji_tried: std::sync::Mutex<lru::LruCache<String, std::time::Instant>>,
 }
+
+/// What an event's content may weigh: a homeserver refuses an event over 64 KiB,
+/// what it adds itself included, and encryption makes one a third larger.
+const CONTENT_MAX: usize = 60_000;
+const CONTENT_MAX_ENCRYPTED: usize = 45_000;
 
 /// Every event a filter matches, paged backwards by `until`: relays answer a
 /// bare filter with their newest few hundred events and an EOSE that doesn't
@@ -115,7 +123,8 @@ impl Bridge {
             typing: Default::default(),
             crypto,
             encrypted_rooms: RwLock::default(),
-            pictures: std::sync::Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).expect("nonzero"))),
+            copies: std::sync::Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(8192).expect("nonzero"))),
+            emoji_tried: std::sync::Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(1024).expect("nonzero"))),
         })
     }
 
@@ -203,15 +212,16 @@ impl Bridge {
             && let Some(crypto) = &self.crypto
             && self.is_encrypted(room).await
         {
-            let encrypted = crypto.encrypt(sender, room, event_type, content).await?;
+            let encrypted = crypto.encrypt(sender, room, event_type, &format::fitting(content, CONTENT_MAX_ENCRYPTED)).await?;
             return match ts_ms {
                 Some(ts) => self.mx.send_ts(who, room, "m.room.encrypted", &encrypted, ts).await,
                 None => self.mx.send(who, room, "m.room.encrypted", &encrypted).await,
             };
         }
+        let content = format::fitting(content, CONTENT_MAX);
         match ts_ms {
-            Some(ts) => self.mx.send_ts(who, room, event_type, content, ts).await,
-            None => self.mx.send(who, room, event_type, content).await,
+            Some(ts) => self.mx.send_ts(who, room, event_type, &content, ts).await,
+            None => self.mx.send(who, room, event_type, &content).await,
         }
     }
 
@@ -229,12 +239,7 @@ impl Bridge {
 
     /// Send a notice as the bot.
     pub async fn notice(&self, room: &str, text: &str) {
-        let (body, html, _) = format::armada_to_matrix(text, &|_| None);
-        let mut content = json!({ "msgtype": "m.notice", "body": body });
-        if let Some(html) = html {
-            content["format"] = json!("org.matrix.custom.html");
-            content["formatted_body"] = json!(html);
-        }
+        let content = format::armada_to_matrix(text, &[], &HashMap::new(), &HashMap::new()).content("m.notice");
         if let Err(e) = self.send(&self.bot_mxid, room, "m.room.message", &content, None).await {
             tracing::warn!(%room, error = %e, "failed to send notice");
         }
