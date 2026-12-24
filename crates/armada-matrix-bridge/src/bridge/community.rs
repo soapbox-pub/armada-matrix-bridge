@@ -840,9 +840,10 @@ impl Community {
         let mut events = super::query_all(&self.b.pool, &self.relays(), filter).await;
         events.sort_by_key(|e| e.created_at);
         tracing::info!(community = %self.id, count = events.len(), "catching up on chat");
+        let deleted = super::to_matrix::deletions(self, &events);
         for event in events {
             let created = event.created_at.as_secs();
-            if let Err(e) = super::to_matrix::handle_backfill(self, event).await {
+            if let Err(e) = super::to_matrix::handle_backfill(self, event, &deleted).await {
                 tracing::debug!(community = %self.id, error = %format!("{e:#}"), "a caught-up post failed");
             }
             if let Some(moved) = advanced(self.chat_cursor, created, now_ms() / 1000) {

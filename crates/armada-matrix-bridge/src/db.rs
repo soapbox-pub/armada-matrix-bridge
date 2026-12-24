@@ -19,6 +19,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (5, include_str!("../migrations/0005_status_reason.sql")),
     (6, include_str!("../migrations/0006_own_wraps.sql")),
     (7, include_str!("../migrations/0007_held_invites.sql")),
+    (8, include_str!("../migrations/0008_deleted_rumors.sql")),
 ];
 
 #[derive(Clone)]
@@ -374,8 +375,24 @@ impl Db {
         Ok(self.one(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE room_id = $1 AND event_id = $2"), &[&room, &event_id]).await?.as_ref().map(MessageRow::from))
     }
 
+    /// Whether a post is mirrored, or anything was until a deletion took it back.
     pub async fn has_rumor(&self, cid: &str, rumor_id: &str) -> Result<bool> {
-        Ok(self.one("SELECT 1 FROM messages WHERE community_id = $1 AND rumor_id = $2 LIMIT 1", &[&cid, &rumor_id]).await?.is_some())
+        let sql = "SELECT 1 FROM messages WHERE community_id = $1 AND rumor_id = $2
+                   UNION ALL SELECT 1 FROM deleted_rumors WHERE community_id = $1 AND rumor_id = $2 LIMIT 1";
+        Ok(self.one(sql, &[&cid, &rumor_id]).await?.is_some())
+    }
+
+    /// Drop the post or reaction a deletion took back, and remember it was: its
+    /// wrap may be read again, and is not to be mirrored again.
+    pub async fn note_deleted(&self, cid: &str, rumor_id: &str) -> Result<()> {
+        self.exec(
+            "WITH m AS (DELETE FROM messages WHERE community_id = $1 AND rumor_id = $2),
+                  r AS (DELETE FROM reactions WHERE community_id = $1 AND rumor_id = $2)
+             INSERT INTO deleted_rumors (community_id, rumor_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            &[&cid, &rumor_id],
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn delete_messages_by_rumor(&self, cid: &str, rumor_id: &str) -> Result<()> {

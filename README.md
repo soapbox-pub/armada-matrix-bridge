@@ -251,8 +251,9 @@ The workspace has three crates.
     community that banned it or was dissolved.
   - **Startup:** the bridge reads the Control Plane, the Guestbook, every
     access plane and every rekey address whole, follows any Refoundings,
-    restores its own Join if it was lost, catches up on chat from its cursor,
-    and reconciles the space with the fold.
+    restores its own Join if it was lost, catches up on chat from its cursor
+    (leaving out what was deleted meanwhile), and reconciles the space with
+    the fold.
   - **Rotations:** it follows Refoundings and private-channel rekeys as a
     member, adopting new keys when its blob is in a rotation and converging on
     a lower sibling root. When a rotation that carries blobs leaves it out, it

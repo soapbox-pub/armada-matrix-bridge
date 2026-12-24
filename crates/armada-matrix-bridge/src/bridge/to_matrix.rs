@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::Result;
+use concord::Bytes32;
 use concord::chat;
+use concord::control::FoldedControl;
+use concord::edition::Citation;
 use concord::kinds::{self, Plane};
 use concord::media::Imeta;
 use concord::roles::perm;
@@ -67,12 +70,53 @@ fn shown(c: &Community, channel_id: &str, opened: &Opened) -> bool {
 }
 
 pub async fn handle(c: &mut Community, event: Event) -> Result<()> {
-    handle_inner(c, event, false, false).await
+    handle_inner(c, event, None, false).await
 }
 
-/// A post from history, caught up rather than live: never a command.
-pub async fn handle_backfill(c: &mut Community, event: Event) -> Result<()> {
-    handle_inner(c, event, true, false).await
+/// A post from history, caught up rather than live: never a command, nor one
+/// that history goes on to delete.
+pub async fn handle_backfill(c: &mut Community, event: Event, deleted: &Deletions) -> Result<()> {
+    handle_inner(c, event, Some(deleted), false).await
+}
+
+/// Who deleted what in a stretch of history: by Channel and rumor id, each
+/// deleter with the authority they cite.
+pub type Deletions = HashMap<(String, String), Vec<(String, Option<Citation>)>>;
+
+/// The deletions among `events`, read before any of them is mirrored: a post
+/// deleted while the bridge was away would otherwise be public again until its
+/// deletion's turn came.
+pub fn deletions(c: &Community, events: &[Event]) -> Deletions {
+    let mut out = Deletions::new();
+    for event in events {
+        let Some(channel) = c.routes.get(&event.pubkey.to_hex()).and_then(|id| c.channel(id)) else { continue };
+        let Some(opened) = open_chat(c, channel, event).filter(|o| o.rumor.kind == kinds::DELETE && stands(c, &channel.id_hex, o)) else { continue };
+        let citation = Citation::from_tags(&opened.rumor.tags);
+        for target in opened.rumor.tags_named("e").filter_map(|t| t.get(1)) {
+            out.entry((channel.id_hex.clone(), target.clone())).or_default().push((opened.author().to_owned(), citation.clone()));
+        }
+    }
+    out
+}
+
+/// Whether one of `deleted` takes back `author`'s rumor of `kind`: their own
+/// deletion, or for a post a moderator's.
+fn taken_back(f: &FoldedControl, community: &Bytes32, channel_id: &str, rumor_id: &str, author: &str, kind: u16, deleted: &Deletions) -> bool {
+    let by = deleted.get(&(channel_id.to_owned(), rumor_id.to_owned()));
+    by.into_iter().flatten().any(|(deleter, citation)| deleter == author || (kind != kinds::REACTION && may_hide(f, community, channel_id, deleter, author, citation.as_ref())))
+}
+
+/// Manage Messages in the Channel (its overwrites on the ranked Roster) and a
+/// strict outrank of the author (CORD-03 §3).
+fn may_hide(f: &FoldedControl, community: &Bytes32, channel_id: &str, deleter: &str, author: &str, citation: Option<&Citation>) -> bool {
+    f.may_hide_in(deleter, author, channel_id) && f.citation_satisfied(community, deleter, citation)
+}
+
+/// Whether Armada's readers show this now: not a post dated ahead, which waits
+/// for its time (CORD-03 §3), nor one [`shown`] says they don't.
+fn stands(c: &Community, channel_id: &str, opened: &Opened) -> bool {
+    let now = now_ms();
+    !is_beyond_horizon(opened.ms, now) && !is_held_ahead(opened.rumor.kind, opened.ms, now) && shown(c, channel_id, opened)
 }
 
 /// The most chat wraps kept waiting per Channel, per author, and in bytes
@@ -122,7 +166,7 @@ impl Waiting {
 /// or time passed; what stands now is mirrored as a late arrival.
 pub async fn retry_waiting(c: &mut Community) {
     for event in c.waiting.take() {
-        if let Err(e) = handle_inner(c, event, false, true).await {
+        if let Err(e) = handle_inner(c, event, None, true).await {
             tracing::debug!(community = %c.id, error = %format!("{e:#}"), "a waiting post failed");
         }
     }
@@ -132,7 +176,8 @@ pub async fn retry_waiting(c: &mut Community) {
 /// restart replays a little history).
 const COMMAND_MAX_AGE_SECS: u64 = 600;
 
-async fn handle_inner(c: &mut Community, event: Event, backfill: bool, retry: bool) -> Result<()> {
+/// `past` is for history: the deletions in the stretch being read.
+async fn handle_inner(c: &mut Community, event: Event, past: Option<&Deletions>, retry: bool) -> Result<()> {
     let Some(channel_id) = c.routes.get(&event.pubkey.to_hex()).cloned() else { return Ok(()) };
     let Some(channel) = c.channel(&channel_id).cloned() else { return Ok(()) };
     if !retry && c.seen.put(event.id.to_hex(), ()).is_some() {
@@ -142,14 +187,12 @@ async fn handle_inner(c: &mut Community, event: Event, backfill: bool, retry: bo
     if opened.author() == c.b.bot_hex() {
         return Ok(());
     }
-    // Dated ahead, a message waits for its time as Armada holds it (CORD-03 §3).
-    let now = now_ms();
-    if is_beyond_horizon(opened.ms, now) || is_held_ahead(opened.rumor.kind, opened.ms, now) || !shown(c, &channel_id, &opened) {
+    if !stands(c, &channel_id, &opened) {
         c.waiting.keep(&event, &channel_id, opened.author());
         return Ok(());
     }
     if super::commands::is_armada_command(&opened.rumor) {
-        if backfill || opened.rumor.created_at + COMMAND_MAX_AGE_SECS < now_ms() / 1000 {
+        if past.is_some() || opened.rumor.created_at + COMMAND_MAX_AGE_SECS < now_ms() / 1000 {
             return Ok(());
         }
         return super::commands::armada(c, &opened, &channel_id).await;
@@ -163,6 +206,9 @@ async fn handle_inner(c: &mut Community, event: Event, backfill: bool, retry: bo
         return Ok(());
     }
     if c.b.db.has_rumor(&c.id, &opened.rumor.id).await? || c.b.db.reaction_by_rumor(&c.id, &opened.rumor.id).await?.is_some() {
+        return Ok(());
+    }
+    if past.is_some_and(|deleted| taken_back(&c.folded, &c.id_bytes, &channel_id, &opened.rumor.id, opened.author(), opened.rumor.kind, deleted)) {
         return Ok(());
     }
     let res = match opened.rumor.kind {
@@ -485,24 +531,21 @@ async fn edit(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Result<
 
 async fn delete(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Result<()> {
     let deleter = opened.author();
-    let citation = concord::edition::Citation::from_tags(&opened.rumor.tags);
+    let citation = Citation::from_tags(&opened.rumor.tags);
     for t in opened.rumor.tags_named("e") {
         let Some(target) = t.get(1) else { continue };
         if let Some(r) = c.b.db.reaction_by_rumor(&c.id, target).await? {
             if r.author == deleter {
                 let pk = PublicKey::from_hex(deleter)?;
                 c.b.mx.redact(As::user(&c.b.ghost_mxid(&pk)), &r.room_id, &r.event_id, None).await?;
-                c.b.db.delete_reaction(&r.room_id, &r.event_id).await?;
+                c.b.db.note_deleted(&c.id, target).await?;
             }
             continue;
         }
         let rows = c.b.db.messages_by_rumor(&c.id, target).await?;
         let Some(first) = rows.first() else { continue };
-        let f = &c.folded;
         let by_author = first.author == deleter;
-        // Manage Messages in the Channel (its overwrites on the ranked Roster)
-        // and a strict outrank of the author (CORD-03 §3).
-        if !by_author && !(f.may_hide_in(deleter, &first.author, &portal.channel_id) && f.citation_satisfied(&c.id_bytes, deleter, citation.as_ref())) {
+        if !by_author && !may_hide(&c.folded, &c.id_bytes, &portal.channel_id, deleter, &first.author, citation.as_ref()) {
             continue;
         }
         let actor = redactor(c, first);
@@ -510,7 +553,7 @@ async fn delete(c: &mut Community, portal: &PortalRow, opened: &Opened) -> Resul
         for row in rows.iter().filter(|r| r.room_id == portal.room_id) {
             c.b.mx.redact(As::user(&actor), &row.room_id, &row.event_id, reason).await?;
         }
-        c.b.db.delete_messages_by_rumor(&c.id, target).await?;
+        c.b.db.note_deleted(&c.id, target).await?;
     }
     Ok(())
 }
@@ -596,12 +639,14 @@ pub async fn backfill(c: &mut Community, channel_id: &str) -> Result<()> {
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(authors).limit(limit * 3);
     let mut events = c.b.pool.query_settled(&c.relays(), vec![filter], Duration::from_secs(10), Duration::from_secs(2)).await;
     events.sort_by_key(|e| e.created_at);
+    let deleted = deletions(c, &events);
     // Keep the newest `limit` visible messages plus whatever refers to them.
     let mut visible = 0usize;
     let mut keep_from = 0;
     for (i, e) in events.iter().enumerate().rev() {
         if let Some(o) = open_chat(c, &ch, e)
             && chat::is_visible_kind(o.rumor.kind)
+            && !taken_back(&c.folded, &c.id_bytes, channel_id, &o.rumor.id, o.author(), o.rumor.kind, &deleted)
         {
             visible += 1;
             if visible >= limit {
@@ -611,9 +656,30 @@ pub async fn backfill(c: &mut Community, channel_id: &str) -> Result<()> {
         }
     }
     for event in events.into_iter().skip(keep_from) {
-        if let Err(e) = handle_inner(c, event, true, false).await {
+        if let Err(e) = handle_backfill(c, event, &deleted).await {
             tracing::debug!(error = %e, "backfill event failed");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // What history goes on to delete isn't shown on the way there: its author's
+    // own deletion, or a moderator's of a post, in the Channel it was sent to.
+    #[test]
+    fn a_deletion_in_the_history_read_takes_back_only_what_its_author_may() {
+        let f = FoldedControl { owner: "owner".into(), ..Default::default() };
+        let by = |deleter: &str| Deletions::from([(("general".to_owned(), "post".to_owned()), vec![(deleter.to_owned(), None)])]);
+        let gone = |channel: &str, kind, deleted: &Deletions| taken_back(&f, &[0; 32], channel, "post", "alice", kind, deleted);
+        assert!(gone("general", kinds::MESSAGE, &by("alice")));
+        assert!(gone("general", kinds::REACTION, &by("alice")));
+        assert!(gone("general", kinds::MESSAGE, &by("owner")), "the owner outranks every member");
+        assert!(!gone("general", kinds::REACTION, &by("owner")), "a reaction is only its author's to take back");
+        assert!(!gone("general", kinds::MESSAGE, &by("mallory")));
+        assert!(!gone("random", kinds::MESSAGE, &by("alice")), "a deletion counts in its own Channel");
+        assert!(!gone("general", kinds::MESSAGE, &Deletions::new()));
+    }
 }
