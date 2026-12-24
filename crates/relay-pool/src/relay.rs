@@ -876,8 +876,12 @@ impl RelayTask {
     /// match: the merged filters can match more than any one of them asked.
     fn on_event(&mut self, id: &SubscriptionId, event: Event) {
         if let Some(bin) = self.wire_ids.get(id.as_str()).and_then(|b| self.bins.get_mut(b)) {
-            if bin.newest.is_none_or(|n| event.created_at > n) {
-                bin.newest = Some(event.created_at);
+            // Never past now: one event dated ahead would have a re-sent REQ
+            // start there, and every subscription sharing it miss what is sent
+            // until then.
+            let at = event.created_at.min(Timestamp::now());
+            if bin.newest.is_none_or(|n| at > n) {
+                bin.newest = Some(at);
             }
             let Some(carried) = bin.carried(id.as_str()) else {
                 return;

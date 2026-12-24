@@ -617,6 +617,32 @@ async fn reconnect_resubscribes_with_since() {
 }
 
 #[tokio::test]
+async fn an_event_dated_ahead_does_not_silence_a_resent_req() {
+    let relay = MockRelay::start(false).await;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let ahead = note(&author, 1, "next year", now + 365 * 24 * 60 * 60);
+    relay.store(ahead.clone());
+
+    let (pool, mut rx) = Pool::new(Keys::generate());
+    pool.subscribe("s", &relay.urls(), vec![Filter::new().kind(Kind::TextNote)]);
+    assert_eq!(collect_until_eose(&mut rx, "s", 1).await, [ahead]);
+
+    relay.drop_connections();
+    while !matches!(timeout(WAIT, rx.recv()).await.unwrap().unwrap(), PoolEvent::Connected { .. }) {}
+    collect_until_eose(&mut rx, "s", 1).await;
+    let since = relay.standing_reqs()[1][0].since.expect("resumes from what it has seen");
+    assert!(since.as_secs() <= Timestamp::now().as_secs(), "resumed from {since}");
+
+    let live = note(&author, 1, "today", now);
+    relay.inject(live.clone());
+    match next_sub_event(&mut rx, "s").await {
+        PoolEvent::Event { event, .. } => assert_eq!(event.id, live.id),
+        other => panic!("expected the message sent today, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn publish_any_returns_on_first_accept() {
     let relay = MockRelay::start(false).await;
     // A relay that accepts the TCP connection and then never speaks.
