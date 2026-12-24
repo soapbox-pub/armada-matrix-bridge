@@ -42,12 +42,21 @@ const FLUSH_SETTLE: Duration = Duration::from_millis(200);
 
 /// Relay messages larger than this are ignored.
 const MAX_MESSAGE_SIZE: usize = 1 << 20;
+/// AUTH challenges longer than this are ignored: each key held for the relay signs
+/// one, and there may be thousands. The usual ones are a few dozen characters.
+const MAX_CHALLENGE_SIZE: usize = 1024;
+/// How much of one query's answer is taken: a relay's largest pages of the largest
+/// events come to about this.
+const MAX_ANSWER_BYTES: usize = 32 << 20;
 /// Hard limit enforced by the websocket layer; exceeding it drops the connection.
 const MAX_WS_MESSAGE_SIZE: usize = 16 << 20;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const DEAD_AFTER: Duration = Duration::from_secs(90);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a relay may take to accept one message. One that stopped reading would
+/// otherwise hold its task, and all that waits for it, for good.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A connection that lived at least this long resets the backoff.
@@ -56,8 +65,13 @@ const STABLE_CONNECTION: Duration = Duration::from_secs(10);
 /// reason, doubling per refusal in a row.
 const RESUBSCRIBE_MIN: Duration = Duration::from_secs(5);
 const RESUBSCRIBE_MAX: Duration = Duration::from_secs(600);
-/// How far before the newest seen event a resubscription starts.
-const SINCE_OVERLAP_SECS: u64 = 60;
+/// How far before the newest seen event a resubscription starts. A relay holds live
+/// events to it too, and passes over those of a sender whose clock is further behind.
+const SINCE_OVERLAP_SECS: u64 = 300;
+/// How long a bin's stored events are held for the EOSE that says they are all
+/// in, from the first of them, and how much of them.
+const HOLD: Duration = Duration::from_secs(5);
+const HOLD_MAX_BYTES: usize = 8 << 20;
 /// How far back NIP-59 dates a gift wrap: at most two days.
 const GIFT_WRAP_BACKDATE_SECS: u64 = 2 * 24 * 60 * 60;
 
@@ -101,16 +115,20 @@ pub(crate) enum Cmd {
 
 pub(crate) enum QueryMsg {
     Event(Box<Event>),
+    /// One that isn't what its author signed, dated so: it takes the place of another in
+    /// what a relay sends at once.
+    False(Timestamp),
     /// The relay answered: everything it holds has been sent.
     Eose,
-    /// The relay is done with this query without answering it (CLOSED,
-    /// unreachable, backing off).
-    Done,
+    /// The relay won't answer this query: it refused it, or its answer had no end.
+    Refused,
+    /// The relay can't be reached.
+    Away,
 }
 
 impl QueryMsg {
     pub(crate) fn is_final(&self) -> bool {
-        !matches!(self, QueryMsg::Event(_))
+        !matches!(self, QueryMsg::Event(_) | QueryMsg::False(_))
     }
 }
 
@@ -127,6 +145,27 @@ struct RelaySub {
     live: bool,
 }
 
+/// One REQ of a bin.
+struct Req {
+    id: String,
+    filters: Vec<Filter>,
+    /// The subscriptions it carries.
+    subs: BTreeSet<String>,
+    /// Open, and an EOSE has said its stored events are all in.
+    answered: bool,
+}
+
+/// What a relay has stored for a bin. It sends the newest first, so it is held
+/// until all of it is in, and handed out oldest first: an edit, a reaction or a
+/// deletion that came before what it is of would find nothing there.
+#[derive(Default)]
+struct Hold {
+    events: BTreeMap<(Timestamp, EventId), Event>,
+    bytes: usize,
+    /// When to hand it out as it is.
+    until: Option<Instant>,
+}
+
 /// Subscriptions sharing one REQ (several, for one oversized subscription).
 ///
 /// Only subscriptions alike in whether this pool can AUTH as every author
@@ -138,13 +177,20 @@ struct Bin {
     authable: bool,
     subs: BTreeSet<String>,
     weight: usize,
-    /// The REQs on the wire: id, filters, and the subscriptions each carries.
-    wire: Vec<(String, Vec<Filter>, BTreeSet<String>)>,
+    /// The REQs on the wire.
+    wire: Vec<Req>,
     /// Bumped by every re-send with new contents, which goes out under new
     /// ids: the EOSE of the REQ being replaced must not mark the
     /// subscriptions of its replacement live.
     generation: u64,
+    /// The newest event there was while every REQ was answered: where a re-sent one
+    /// may start.
     newest: Option<Timestamp>,
+    /// The newest of an answer still coming in. What is missing of one cut short is
+    /// older.
+    newest_unanswered: Option<Timestamp>,
+    /// From a (re-)send until its answer is in.
+    hold: Option<Hold>,
     dirty: bool,
     sent_epoch: u64,
     awaiting_auth: bool,
@@ -163,6 +209,8 @@ impl Bin {
             wire: Vec::new(),
             generation: 0,
             newest: None,
+            newest_unanswered: None,
+            hold: None,
             dirty: false,
             sent_epoch: 0,
             awaiting_auth: false,
@@ -171,14 +219,21 @@ impl Bin {
         }
     }
 
-    /// The subscriptions a REQ of this bin carries.
-    fn carried(&self, wire_id: &str) -> Option<&BTreeSet<String>> {
-        self.wire.iter().find(|(id, _, _)| id == wire_id).map(|(_, _, subs)| subs)
+    fn is_answered(&self) -> bool {
+        !self.wire.is_empty() && self.wire.iter().all(|req| req.answered)
+    }
+
+    fn set_answered(&mut self, wire_id: &str, answered: bool) {
+        for req in self.wire.iter_mut().filter(|req| req.id == wire_id) {
+            req.answered = answered;
+        }
     }
 }
 
 struct PendingQuery {
     filters: Vec<Filter>,
+    /// What has come of the answer.
+    bytes: usize,
     /// When it was asked for, to time the relay's answer.
     created: Instant,
     tx: mpsc::UnboundedSender<QueryMsg>,
@@ -314,6 +369,17 @@ fn tls_connector() -> Connector {
     Connector::Rustls(config.clone())
 }
 
+async fn send(ws: &mut Ws, msg: Message) -> Result<(), String> {
+    match tokio::time::timeout(SEND_TIMEOUT, ws.send(msg)).await {
+        Ok(sent) => sent.map_err(|e| e.to_string()),
+        Err(_) => Err("the relay takes nothing".to_string()),
+    }
+}
+
+async fn close(ws: &mut Ws) {
+    let _ = tokio::time::timeout(SEND_TIMEOUT, ws.close(None)).await;
+}
+
 fn jitter(d: Duration) -> Duration {
     let extra = rand::thread_rng().gen_range(0.0..0.5);
     d.mul_f64(1.0 + extra)
@@ -417,6 +483,7 @@ impl RelayTask {
             Tick,
             Resubscribe,
             Flush,
+            Release,
         }
 
         tracing::debug!(relay = %self.url, "connected");
@@ -434,13 +501,14 @@ impl RelayTask {
                 self.shared.stat(&self.url, |s| s.reqs = reqs);
             }
             for msg in std::mem::take(&mut self.out) {
-                if let Err(e) = ws.send(Message::Text(msg.into())).await {
+                if let Err(e) = send(&mut ws, Message::Text(msg.into())).await {
                     tracing::debug!(relay = %self.url, error = %e, "send failed");
                     return Outcome::Disconnected;
                 }
             }
 
             let next_retry = self.bins.values().filter_map(|b| b.retry_at).min();
+            let release_at = self.bins.values().filter_map(|b| b.hold.as_ref()?.until).min();
             let flush_at = self.flush_at;
             let ev = tokio::select! {
                 cmd = self.rx.recv() => Ev::Cmd(cmd),
@@ -448,12 +516,13 @@ impl RelayTask {
                 _ = tick.tick() => Ev::Tick,
                 _ = tokio::time::sleep_until(next_retry.unwrap_or_else(Instant::now)), if next_retry.is_some() => Ev::Resubscribe,
                 _ = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => Ev::Flush,
+                _ = tokio::time::sleep_until(release_at.unwrap_or_else(Instant::now)), if release_at.is_some() => Ev::Release,
             };
 
             match ev {
                 Ev::Cmd(Some(cmd)) => self.handle_cmd(cmd),
                 Ev::Cmd(None) => {
-                    let _ = ws.close(None).await;
+                    close(&mut ws).await;
                     return Outcome::Exit;
                 }
                 Ev::Ws(Some(Ok(msg))) => {
@@ -477,12 +546,20 @@ impl RelayTask {
                     }
                 }
                 Ev::Flush => self.flush(),
+                Ev::Release => {
+                    let now = Instant::now();
+                    let is_due = |b: &Bin| b.hold.as_ref().and_then(|hold| hold.until).is_some_and(|t| t <= now);
+                    let due: Vec<u64> = self.bins.iter().filter(|(_, b)| is_due(b)).map(|(id, _)| *id).collect();
+                    for id in due {
+                        self.release(id);
+                    }
+                }
                 Ev::Tick => {
                     if last_rx.elapsed() >= DEAD_AFTER {
                         tracing::warn!(relay = %self.url, "relay silent, reconnecting");
                         return Outcome::Disconnected;
                     }
-                    if ws.send(Message::Ping(Default::default())).await.is_err() {
+                    if send(&mut ws, Message::Ping(Default::default())).await.is_err() {
                         return Outcome::Disconnected;
                     }
                     if self.has_work() {
@@ -490,7 +567,7 @@ impl RelayTask {
                     } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_TIMEOUT
                         && self.try_exit()
                     {
-                        let _ = ws.close(None).await;
+                        close(&mut ws).await;
                         return Outcome::Exit;
                     }
                 }
@@ -527,6 +604,9 @@ impl RelayTask {
     fn on_disconnect(&mut self) {
         self.conn = None;
         self.out.clear();
+        for id in self.bins.keys().copied().collect::<Vec<_>>() {
+            self.release(id);
+        }
         for bin in self.bins.values_mut() {
             bin.awaiting_auth = false;
         }
@@ -543,7 +623,7 @@ impl RelayTask {
 
     fn fail_pending(&mut self, reason: &str) {
         for (_, q) in self.queries.drain() {
-            let _ = q.tx.send(QueryMsg::Done);
+            let _ = q.tx.send(QueryMsg::Away);
         }
         for (_, p) in self.publishes.drain() {
             for tx in p.txs {
@@ -604,6 +684,7 @@ impl RelayTask {
         self.schedule_flush();
     }
 
+    /// Remove a subscription, for good or for one of the same name to take its place.
     fn remove_sub(&mut self, sub_id: &str) {
         let Some(sub) = self.subs.remove(sub_id) else {
             return;
@@ -611,6 +692,16 @@ impl RelayTask {
         let Some(bin) = self.bins.get_mut(&sub.bin) else {
             return;
         };
+        // What is held was sent for it as it was: the one after it may not ask for that.
+        for event in bin.hold.iter().flat_map(|hold| hold.events.values()) {
+            if sub.filters.iter().any(|f| wire::asks_for(f, event)) {
+                self.shared.deliver(&self.url, sub_id, event.clone());
+            }
+        }
+        // Nor is what answers these REQs an answer to that one.
+        for req in &mut bin.wire {
+            req.subs.remove(sub_id);
+        }
         bin.subs.remove(sub_id);
         bin.weight -= sub.weight;
         if !bin.subs.is_empty() {
@@ -619,9 +710,9 @@ impl RelayTask {
             return;
         }
         let bin = self.bins.remove(&sub.bin).expect("just read");
-        for (wid, _, _) in bin.wire {
-            self.wire_ids.remove(&wid);
-            self.push(ClientMessage::close(SubscriptionId::new(wid)));
+        for req in bin.wire {
+            self.wire_ids.remove(&req.id);
+            self.push(ClientMessage::close(SubscriptionId::new(req.id)));
         }
     }
 
@@ -652,6 +743,8 @@ impl RelayTask {
             .iter()
             .filter_map(|s| Some((s.as_str(), self.subs.get(s)?)))
             .flat_map(|(s, sub)| sub.filters.iter().map(move |f| (s, f, floor.filter(|_| sub.live).map(|t| resume_from(f, t)))))
+            // A relay may refuse the whole REQ for one of these.
+            .filter(|(_, f, _)| !wire::asks_for_nothing(f))
             .collect();
         let parts = wire::pack(wire::merge(entries));
         let bin = self.bins.get_mut(&id).expect("just read");
@@ -666,19 +759,19 @@ impl RelayTask {
                 .map(|(i, part)| {
                     let filters = part.iter().map(|c| c.filter.clone()).collect();
                     let subs = part.into_iter().flat_map(|c| c.subs).collect();
-                    (format!("w.{id}.{generation}.{i}"), filters, subs)
+                    Req { id: format!("w.{id}.{generation}.{i}"), filters, subs, answered: false }
                 })
                 .collect(),
         );
-        for (wid, _, _) in &old {
-            self.wire_ids.remove(wid);
+        for req in &old {
+            self.wire_ids.remove(&req.id);
         }
-        for (wid, _, _) in &self.bins[&id].wire {
-            self.wire_ids.insert(wid.clone(), id);
+        for req in &self.bins[&id].wire {
+            self.wire_ids.insert(req.id.clone(), id);
         }
         self.send_bin(id);
-        for (wid, _, _) in old {
-            self.push(ClientMessage::close(SubscriptionId::new(wid)));
+        for req in old {
+            self.push(ClientMessage::close(SubscriptionId::new(req.id)));
         }
     }
 
@@ -694,11 +787,12 @@ impl RelayTask {
         bin.sent_epoch = epoch;
         bin.retry_at = None;
         bin.awaiting_auth = false;
-        let reqs = bin
-            .wire
-            .iter()
-            .map(|(wid, filters, _)| ClientMessage::req(SubscriptionId::new(wid), filters.clone()).as_json());
-        self.out.extend(reqs);
+        // One still holding goes on as it was, so nothing waits longer for it.
+        bin.hold.get_or_insert_default();
+        for req in &mut bin.wire {
+            req.answered = false;
+            self.out.push(ClientMessage::req(SubscriptionId::new(&req.id), req.filters.clone()).as_json());
+        }
     }
 
     /// Send waiting queries while there is room under [`MAX_REQS`].
@@ -767,13 +861,14 @@ impl RelayTask {
             Cmd::Unsubscribe { sub_id } => self.remove_sub(&sub_id),
             Cmd::Query { id, filters, tx } => {
                 if self.backing_off() {
-                    let _ = tx.send(QueryMsg::Done);
+                    let _ = tx.send(QueryMsg::Away);
                     return;
                 }
                 self.queries.insert(
                     id.clone(),
                     PendingQuery {
                         filters,
+                        bytes: 0,
                         created: Instant::now(),
                         tx,
                         sent: false,
@@ -872,46 +967,106 @@ impl RelayTask {
         }
     }
 
-    /// A bin's event goes to each subscription it carries whose own filters
-    /// match: the merged filters can match more than any one of them asked.
     fn on_event(&mut self, id: &SubscriptionId, event: Event) {
-        if let Some(bin) = self.wire_ids.get(id.as_str()).and_then(|b| self.bins.get_mut(b)) {
+        // Here, before it counts as seen: a relay could otherwise keep what the others
+        // have from being heard, by sending something else under its id.
+        if !crate::verified(&event) {
+            tracing::debug!(relay = %self.url, event = %event.id, "not an event its author signed");
+            if let Some(q) = self.queries.get(id).filter(|q| q.filters.iter().any(|f| wire::asks_for(f, &event))) {
+                let _ = q.tx.send(QueryMsg::False(event.created_at));
+            }
+            return;
+        }
+        if let Some(&bin_id) = self.wire_ids.get(id.as_str()) {
+            let Some(bin) = self.bins.get_mut(&bin_id) else {
+                return;
+            };
             // Never past now: one event dated ahead would have a re-sent REQ
             // start there, and every subscription sharing it miss what is sent
             // until then.
             let at = event.created_at.min(Timestamp::now());
-            if bin.newest.is_none_or(|n| at > n) {
-                bin.newest = Some(at);
-            }
-            let Some(carried) = bin.carried(id.as_str()) else {
+            let newest = if bin.is_answered() { &mut bin.newest } else { &mut bin.newest_unanswered };
+            *newest = (*newest).max(Some(at));
+            let Some(hold) = &mut bin.hold else {
+                self.hand_out(bin_id, [event]);
                 return;
             };
-            let opts = MatchEventOptions::default();
-            for sub_id in carried {
+            hold.until.get_or_insert_with(|| Instant::now() + HOLD);
+            hold.bytes += crate::weight(&event);
+            hold.events.insert((event.created_at, event.id), event);
+            if hold.bytes > HOLD_MAX_BYTES {
+                hold.bytes = 0;
+                let events = std::mem::take(&mut hold.events);
+                self.hand_out(bin_id, events.into_values());
+            }
+        } else if let Some(q) = self.queries.get_mut(id) {
+            // Callers take what comes for what they asked for.
+            if !q.filters.iter().any(|f| wire::asks_for(f, &event)) {
+                tracing::debug!(relay = %self.url, event = %event.id, "not an event that was asked for");
+                return;
+            }
+            q.bytes += crate::weight(&event);
+            let _ = q.tx.send(QueryMsg::Event(Box::new(event)));
+            if q.bytes > MAX_ANSWER_BYTES {
+                tracing::warn!(relay = %self.url, "a query's answer has no end");
+                if let Some(q) = self.queries.remove(id) {
+                    let _ = q.tx.send(QueryMsg::Refused);
+                }
+                self.push(ClientMessage::close(id.clone()));
+            }
+        }
+    }
+
+    /// A bin's event goes to each of its subscriptions whose own filters match:
+    /// the merged filters can match more than any one of them asked.
+    fn hand_out(&self, id: u64, events: impl IntoIterator<Item = Event>) {
+        let Some(bin) = self.bins.get(&id) else {
+            return;
+        };
+        for event in events {
+            for sub_id in &bin.subs {
                 if let Some(sub) = self.subs.get(sub_id)
-                    && sub.filters.iter().any(|f| f.match_event(&event, opts))
+                    && sub.filters.iter().any(|f| wire::asks_for(f, &event))
                 {
                     self.shared.deliver(&self.url, sub_id, event.clone());
                 }
             }
-        } else if let Some(q) = self.queries.get(id) {
-            let _ = q.tx.send(QueryMsg::Event(Box::new(event)));
+        }
+    }
+
+    /// Hand out what a bin holds. What comes after isn't held.
+    fn release(&mut self, id: u64) {
+        if let Some(hold) = self.bins.get_mut(&id).and_then(|bin| bin.hold.take()) {
+            self.hand_out(id, hold.events.into_values());
+        }
+    }
+
+    /// Once all of a bin's REQs are answered, all that was stored for it is in.
+    fn settle(&mut self, id: u64) {
+        let Some(bin) = self.bins.get_mut(&id).filter(|bin| bin.is_answered()) else {
+            return;
+        };
+        bin.newest = bin.newest.max(bin.newest_unanswered.take());
+        let carried: BTreeSet<String> = bin.wire.iter().flat_map(|req| &req.subs).cloned().collect();
+        self.release(id);
+        for sub_id in carried {
+            if let Some(sub) = self.subs.get_mut(&sub_id) {
+                sub.live = true;
+                self.shared.emit(crate::PoolEvent::Eose {
+                    relay: self.url.clone(),
+                    sub_id,
+                });
+            }
         }
     }
 
     fn on_eose(&mut self, id: &SubscriptionId) {
-        if let Some(bin) = self.wire_ids.get(id.as_str()).and_then(|b| self.bins.get_mut(b)) {
-            bin.refusals = 0;
-            let carried = bin.carried(id.as_str()).cloned().unwrap_or_default();
-            for sub_id in carried {
-                if let Some(sub) = self.subs.get_mut(&sub_id) {
-                    sub.live = true;
-                    self.shared.emit(crate::PoolEvent::Eose {
-                        relay: self.url.clone(),
-                        sub_id,
-                    });
-                }
+        if let Some(&bin_id) = self.wire_ids.get(id.as_str()) {
+            if let Some(bin) = self.bins.get_mut(&bin_id) {
+                bin.refusals = 0;
+                bin.set_answered(id.as_str(), true);
             }
+            self.settle(bin_id);
         } else if let Some(q) = self.queries.remove(id) {
             let took = q.created.elapsed().as_millis() as u64;
             self.shared.stat(&self.url, |s| {
@@ -927,11 +1082,12 @@ impl RelayTask {
     fn on_closed(&mut self, id: &SubscriptionId, reason: &str) {
         let auth = is_auth_required(reason);
         if let Some(&bin_id) = self.wire_ids.get(id.as_str())
-            && let Some(sub) = self.bins.get_mut(&bin_id)
+            && let Some(bin) = self.bins.get_mut(&bin_id)
         {
+            bin.set_answered(id.as_str(), false);
             if auth {
                 tracing::debug!(relay = %self.url, sub = %id, %reason, "subscription needs auth");
-                sub.awaiting_auth = true;
+                bin.awaiting_auth = true;
             } else if is_transient(reason) {
                 // Kept and re-sent, never dropped: a rate limiter or a full
                 // connection says nothing about the subscription, and a
@@ -939,9 +1095,9 @@ impl RelayTask {
                 // stayed silent for it for the life of the process. A
                 // community boot meeting relay.dreamith.to's limiter cost it
                 // its live chat on that relay this way (2026-10-16).
-                let delay = jitter((RESUBSCRIBE_MIN * 2u32.pow(sub.refusals.min(7))).min(RESUBSCRIBE_MAX));
-                sub.refusals += 1;
-                sub.retry_at = Some(Instant::now() + delay);
+                let delay = jitter((RESUBSCRIBE_MIN * 2u32.pow(bin.refusals.min(7))).min(RESUBSCRIBE_MAX));
+                bin.refusals += 1;
+                bin.retry_at = Some(Instant::now() + delay);
                 self.shared.stat(&self.url, |s| s.refused += 1);
                 tracing::warn!(relay = %self.url, sub = %id, %reason, retry_in_s = delay.as_secs(), "subscription closed by relay; will re-send");
                 return;
@@ -950,8 +1106,19 @@ impl RelayTask {
                 // bin's next change; asking again now would hear the same.
                 tracing::warn!(relay = %self.url, sub = %id, %reason, "subscription closed by relay");
                 self.shared.stat(&self.url, |s| s.closed += 1);
-                sub.wire.retain(|(wid, _, _)| wid != id.as_str());
+                // Nor is any of them answered by the bin's other REQs alone.
+                let refused: BTreeSet<String> = bin.wire.iter().filter(|req| req.id == id.as_str()).flat_map(|req| req.subs.clone()).collect();
+                for sub_id in &refused {
+                    if let Some(sub) = self.subs.get_mut(sub_id) {
+                        sub.live = false;
+                    }
+                }
+                bin.wire.retain(|req| req.id != id.as_str());
+                for req in &mut bin.wire {
+                    req.subs.retain(|sub_id| !refused.contains(sub_id));
+                }
                 self.wire_ids.remove(id.as_str());
+                self.settle(bin_id);
                 return;
             }
         } else if let Some(q) = self.queries.get_mut(id) {
@@ -960,7 +1127,7 @@ impl RelayTask {
             } else {
                 tracing::debug!(relay = %self.url, %reason, "query closed by relay");
                 if let Some(q) = self.queries.remove(id) {
-                    let _ = q.tx.send(QueryMsg::Done);
+                    let _ = q.tx.send(QueryMsg::Refused);
                 }
                 return;
             }
@@ -1010,6 +1177,10 @@ impl RelayTask {
     }
 
     fn on_challenge(&mut self, challenge: String) {
+        if challenge.len() > MAX_CHALLENGE_SIZE {
+            tracing::warn!(relay = %self.url, len = challenge.len(), "ignoring an oversized AUTH challenge");
+            return;
+        }
         let Some(conn) = &mut self.conn else {
             return;
         };
@@ -1096,7 +1267,7 @@ impl RelayTask {
         }
         for id in give_up {
             if let Some(q) = self.queries.remove(&id) {
-                let _ = q.tx.send(QueryMsg::Done);
+                let _ = q.tx.send(QueryMsg::Refused);
             }
         }
 

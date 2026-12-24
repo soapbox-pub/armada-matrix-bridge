@@ -10,8 +10,8 @@
 //!
 //! Each relay gets one connection task that reconnects with exponential
 //! backoff, re-subscribes with a raised `since`, pings the relay periodically,
-//! and shuts down after a few minutes with nothing to do. Event signatures are
-//! not verified here; consumers are expected to do that.
+//! and shuts down after a few minutes with nothing to do. Whatever isn't an event
+//! its author signed, or isn't what was asked for, is dropped.
 //!
 //! All methods that may open a connection must be called from within a Tokio
 //! runtime.
@@ -21,11 +21,14 @@ mod url;
 mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use nostr::prelude::*;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::relay::{Cmd, QueryMsg};
@@ -33,6 +36,8 @@ pub use crate::url::normalize_relay_url;
 
 /// Maximum number of event ids remembered per subscription for deduplication.
 const DEDUP_CAPACITY: usize = 50_000;
+/// Good signatures remembered; all are forgotten past it.
+const VERIFIED_MAX: usize = 200_000;
 
 /// Something that happened in the pool.
 #[derive(Debug, Clone)]
@@ -177,6 +182,41 @@ impl Seen {
     }
 }
 
+/// Whether an event is what its author signed.
+///
+/// Its id is worked out every time, as that is what ties it to the content, but a
+/// signature found good is remembered: history arrives once per relay per reader,
+/// and checking each copy's was about a quarter of all boot CPU in the TypeScript
+/// bridge (2026-09-24 profile).
+pub(crate) fn verified(event: &Event) -> bool {
+    static GOOD: Mutex<Option<HashSet<(EventId, Signature)>>> = Mutex::new(None);
+    let lock = || GOOD.lock().unwrap_or_else(|e| e.into_inner());
+    if !event.verify_id() {
+        return false;
+    }
+    let key = (event.id, event.sig);
+    if lock().as_ref().is_some_and(|good| good.contains(&key)) {
+        return true;
+    }
+    if !event.verify_signature() {
+        return false;
+    }
+    let mut good = lock();
+    let good = good.get_or_insert_with(HashSet::new);
+    if good.len() >= VERIFIED_MAX {
+        good.clear();
+    }
+    good.insert(key);
+    true
+}
+
+/// What an event takes in memory, about. Its JSON tells little of that: a tag of empty
+/// strings takes eight times its own length.
+pub(crate) fn weight(event: &Event) -> usize {
+    let strings = |tag: &Tag| tag.as_slice().iter().map(|s| size_of::<String>() + s.len()).sum::<usize>();
+    size_of::<Event>() + event.content.len() + event.tags.iter().map(|tag| size_of::<Tag>() + strings(tag)).sum::<usize>()
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -250,6 +290,13 @@ impl Shared {
         st.strikes.get(relay).is_some_and(|(n, at)| *n >= STRIKES_TO_DEMOTE && at.elapsed() < DEMOTION)
     }
 
+    /// The relays of `relays` not to wait for; none, where that would be all of them.
+    fn not_waited_for(&self, relays: &BTreeSet<String>) -> HashSet<String> {
+        let st = self.lock();
+        let late: HashSet<String> = relays.iter().filter(|r| Self::unresponsive(&st, r)).cloned().collect();
+        if late.len() == relays.len() { HashSet::new() } else { late }
+    }
+
     pub(crate) fn stat(&self, relay: &str, f: impl FnOnce(&mut RelayStats)) {
         f(self.lock().stats.entry(relay.to_string()).or_default());
     }
@@ -298,6 +345,187 @@ impl Shared {
         if let Some(tx) = st.relays.get(relay) {
             let _ = tx.send(cmd);
         }
+    }
+}
+
+/// The queries of one caller, taken back once it has what it wants, or is dropped
+/// halfway: left with the relay, each would hold one of its few REQs until answered.
+struct Asked {
+    shared: Arc<Shared>,
+    queries: Vec<(String, SubscriptionId)>,
+}
+
+impl Asked {
+    fn new(shared: &Arc<Shared>) -> Asked {
+        Asked { shared: shared.clone(), queries: Vec::new() }
+    }
+
+    fn ask(&mut self, relay: &str, filters: Vec<Filter>, tx: mpsc::UnboundedSender<QueryMsg>) {
+        let id = SubscriptionId::generate();
+        self.queries.push((relay.to_string(), id.clone()));
+        self.shared.send(&mut self.shared.lock(), relay, Cmd::Query { id, filters, tx });
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        let st = self.shared.lock();
+        for (relay, id) in self.queries.drain(..) {
+            Shared::send_existing(&st, &relay, Cmd::CancelQuery { id });
+        }
+    }
+}
+
+/// An event one caller is publishing, given up by the relays that haven't answered once
+/// that caller stops waiting for them. Declared before the receivers of their answers,
+/// so that it is dropped after them: what someone else still waits for is kept.
+struct Offered {
+    shared: Arc<Shared>,
+    id: EventId,
+    relays: Vec<String>,
+}
+
+impl Offered {
+    fn new(shared: &Arc<Shared>, event: &Event) -> Offered {
+        Offered { shared: shared.clone(), id: event.id, relays: Vec::new() }
+    }
+
+    fn offer(&mut self, relay: &str, event: &Event) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        self.relays.push(relay.to_string());
+        self.shared.send(&mut self.shared.lock(), relay, Cmd::Publish { event: Box::new(event.clone()), tx });
+        rx
+    }
+}
+
+impl Drop for Offered {
+    fn drop(&mut self) {
+        let st = self.shared.lock();
+        for relay in self.relays.drain(..) {
+            Shared::send_existing(&st, &relay, Cmd::CancelPublish { id: self.id });
+        }
+    }
+}
+
+/// Pages read of what one relay holds, at most: a backstop against one with no end to it.
+const MAX_PAGES: usize = 500;
+/// A page of fewer events than this is taken for the last. No relay is known to stop
+/// this short, and nearly every read is of less.
+const SHORT_PAGE: usize = 50;
+/// How often a relay that refuses a page is asked for it again, and after how long.
+const REFUSALS: usize = 5;
+const REFUSED_PAUSE: Duration = Duration::from_secs(2);
+
+/// How far [`Pool::query_all`] goes.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// How long a relay has to send the next event of a page, or say that was the last.
+    pub page: Duration,
+    /// The same, once one relay has sent all it holds, if it holds any.
+    pub grace: Option<Duration>,
+    /// How long all of it may take.
+    pub total: Duration,
+    /// What it may hold.
+    pub bytes: usize,
+}
+
+/// What a query read.
+#[derive(Debug, Clone, Default)]
+pub struct Read {
+    pub events: Vec<Event>,
+    /// Whether that is all that was asked for, as far as the relays tell: one that holds
+    /// some of it sent all, or each that can be reached says it holds none.
+    pub whole: bool,
+}
+
+/// A read of all there is, as far as it has come.
+struct Reading {
+    limits: Limits,
+    /// When the first relay that holds some of it had sent all.
+    whole: watch::Sender<Option<Instant>>,
+    /// Relays still being read that are worth waiting for.
+    waited_for: AtomicUsize,
+    /// Others, slow of late: waited for only while none has sent all it holds.
+    late: AtomicUsize,
+    found: Mutex<Found>,
+}
+
+#[derive(Default)]
+struct Found {
+    ids: HashSet<EventId>,
+    events: Vec<Event>,
+    bytes: usize,
+    /// A relay sent some of it.
+    some: bool,
+    /// A relay says it holds none of it.
+    none: bool,
+    /// A relay that can be reached didn't say what it holds.
+    unsaid: bool,
+}
+
+/// What came of asking a relay for a page.
+struct Page {
+    /// What it sent, false events included.
+    count: usize,
+    oldest: Option<u64>,
+    holds_some: bool,
+    end: End,
+}
+
+impl Page {
+    fn passed(&mut self, at: Timestamp) {
+        self.count += 1;
+        self.oldest = Some(self.oldest.map_or(at.as_secs(), |oldest| oldest.min(at.as_secs())));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// That was all it holds, or all it sends at once.
+    Answered,
+    /// It refused.
+    Refused,
+    /// It can't be reached.
+    Away,
+    /// It took too long.
+    Late,
+    /// More than a read may hold.
+    Full,
+}
+
+impl Reading {
+    fn found(&self) -> MutexGuard<'_, Found> {
+        self.found.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep an event, if there is room.
+    fn keep(&self, event: Event) -> bool {
+        let mut found = self.found();
+        found.some = true;
+        if found.ids.insert(event.id) {
+            found.bytes += weight(&event);
+            found.events.push(event);
+        }
+        found.bytes <= self.limits.bytes
+    }
+
+    /// Note that a relay was read to its end.
+    fn end(&self, holds_some: bool) {
+        if holds_some {
+            self.whole.send_if_modified(|whole| {
+                let first = whole.is_none();
+                whole.get_or_insert_with(Instant::now);
+                first
+            });
+        } else {
+            self.found().none = true;
+        }
+    }
+
+    /// Whether no relay still being read is worth waiting for.
+    fn is_over(&self) -> bool {
+        let left = |relays: &AtomicUsize| relays.load(Ordering::Relaxed) > 0;
+        !left(&self.waited_for) && (self.whole.borrow().is_some() || !left(&self.late))
     }
 }
 
@@ -382,10 +610,10 @@ impl Pool {
     /// relays lazily. Subscriptions do not get a REQ each: every relay task
     /// merges them into a few (see `wire.rs` and `relay.rs`), and routes what
     /// arrives by each subscription's own filters. A re-sent REQ starts each
-    /// subscription whose stored events are in from (newest created_at seen on
-    /// that REQ) - 60s, never below its own since. Each event id is delivered
-    /// at most once per sub_id (bounded to the most recent 50k ids per
-    /// subscription).
+    /// subscription whose stored events are in from a few minutes before the
+    /// newest seen on that REQ, never below its own since. What a relay has stored is
+    /// delivered oldest first. Each event id is delivered at most once per
+    /// sub_id (bounded to the most recent 50k ids per subscription).
     pub fn subscribe(&self, sub_id: &str, relays: &[String], filters: Vec<Filter>) {
         let relays = normalize_all(relays);
         let shared = self.shared();
@@ -449,7 +677,7 @@ impl Pool {
         filters: Vec<Filter>,
         timeout: Duration,
     ) -> Vec<Event> {
-        self.query_inner(relays, filters, timeout, None).await
+        self.query_inner(relays, filters, timeout, None).await.events
     }
 
     /// [`Pool::query`] that stops waiting `grace` after the first relay
@@ -468,7 +696,7 @@ impl Pool {
         filters: Vec<Filter>,
         timeout: Duration,
         grace: Duration,
-    ) -> Vec<Event> {
+    ) -> Read {
         self.query_inner(relays, filters, timeout, Some(grace)).await
     }
 
@@ -478,50 +706,30 @@ impl Pool {
         filters: Vec<Filter>,
         timeout: Duration,
         grace: Option<Duration>,
-    ) -> Vec<Event> {
+    ) -> Read {
         let mut deadline = Instant::now() + timeout;
         let relays = normalize_all(relays);
         if relays.is_empty() {
-            return Vec::new();
+            return Read::default();
         }
         // Relays a settled query waits for answer on `tx`; the ones it won't
-        // wait for (see `Shared::unresponsive`) on `tx_extra`, which is read
-        // for events but never holds the query open. Unless every relay is
-        // unresponsive: then they are all waited for, as before.
+        // wait for on `tx_extra`, which is read for events but never holds the
+        // query open.
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (tx_extra, mut rx_extra) = mpsc::unbounded_channel();
-        let mut ids = Vec::with_capacity(relays.len());
-        let mut remaining = 0;
-        {
-            let shared = self.shared();
-            let mut st = shared.lock();
-            let skipped: HashSet<&String> = match grace {
-                Some(_) => relays.iter().filter(|r| Shared::unresponsive(&st, r)).collect(),
-                None => HashSet::new(),
-            };
-            let skipped = if skipped.len() == relays.len() { HashSet::new() } else { skipped };
-            for r in &relays {
-                let id = SubscriptionId::generate();
-                ids.push((r.clone(), id.clone()));
-                let waited = !skipped.contains(r);
-                remaining += usize::from(waited);
-                shared.send(
-                    &mut st,
-                    r,
-                    Cmd::Query {
-                        id,
-                        filters: filters.clone(),
-                        tx: if waited { tx.clone() } else { tx_extra.clone() },
-                    },
-                );
-            }
+        let late = grace.map(|_| self.shared().not_waited_for(&relays)).unwrap_or_default();
+        let mut remaining = relays.len() - late.len();
+        let mut asked = Asked::new(self.shared());
+        for r in &relays {
+            asked.ask(r, filters.clone(), if late.contains(r) { tx_extra.clone() } else { tx.clone() });
         }
         drop(tx);
         drop(tx_extra);
 
         let mut seen = HashSet::new();
         let mut events = Vec::new();
-        let mut settling = false;
+        // Whether a relay has sent all it has, and one that is waited for has.
+        let (mut whole, mut settling) = (false, false);
         let mut extra_open = true;
         while remaining > 0 {
             let next = tokio::time::timeout_at(deadline, async {
@@ -537,25 +745,160 @@ impl Pool {
                         events.push(*event);
                     }
                 }
+                Ok((_, Some(QueryMsg::False(_)))) => {}
                 Ok((false, None)) => extra_open = false,
-                Ok((false, Some(_))) => {}
+                Ok((false, Some(msg))) => whole |= matches!(msg, QueryMsg::Eose),
                 Ok((true, Some(QueryMsg::Eose))) => {
+                    whole = true;
                     remaining -= 1;
                     if let Some(grace) = grace.filter(|_| !settling) {
                         settling = true;
                         deadline = deadline.min(Instant::now() + grace);
                     }
                 }
-                Ok((true, Some(QueryMsg::Done))) => remaining -= 1,
+                Ok((true, Some(QueryMsg::Refused | QueryMsg::Away))) => remaining -= 1,
                 Ok((true, None)) | Err(_) => break,
             }
         }
+        Read { events, whole }
+    }
 
-        let st = self.shared().lock();
-        for (r, id) in ids {
-            Shared::send_existing(&st, &r, Cmd::CancelQuery { id });
+    /// Every event `filter` matches, in no order. A relay answers with its newest few
+    /// hundred at most, and with an EOSE that doesn't say it stopped short, so each is
+    /// asked again for what is older than the oldest it sent, until nothing is.
+    ///
+    /// Each on its own: paged together, what only one with small pages holds would be
+    /// passed over, and one event dated 1970 would end the read for them all. A relay
+    /// that refuses a page is asked again a few times, unless another has sent all it holds.
+    pub async fn query_all(&self, relays: &[String], filter: Filter, limits: Limits) -> Read {
+        let relays = normalize_all(relays);
+        let late = self.shared().not_waited_for(&relays);
+        let reading = Reading {
+            limits,
+            whole: watch::Sender::new(None),
+            waited_for: AtomicUsize::new(relays.len() - late.len()),
+            late: AtomicUsize::new(late.len()),
+            found: Mutex::default(),
+        };
+        let mut reads: FuturesUnordered<_> = relays
+            .iter()
+            .map(|relay| {
+                let (reading, filter) = (&reading, &filter);
+                let left = if late.contains(relay) { &reading.late } else { &reading.waited_for };
+                async move {
+                    self.read_relay(relay, filter, left, reading).await;
+                    left.fetch_sub(1, Ordering::Relaxed);
+                }
+            })
+            .collect();
+        let read = std::future::poll_fn(|cx| {
+            loop {
+                let next = reads.poll_next_unpin(cx);
+                if reading.is_over() || matches!(next, Poll::Ready(None)) {
+                    return Poll::Ready(());
+                }
+                if next.is_pending() {
+                    return Poll::Pending;
+                }
+            }
+        });
+        let in_time = tokio::time::timeout(limits.total, read).await.is_ok();
+        drop(reads);
+        let found = reading.found.into_inner().unwrap_or_else(|e| e.into_inner());
+        let holds_none = found.none && !found.some && !found.unsaid && in_time;
+        Read { events: found.events, whole: holds_none || reading.whole.borrow().is_some() }
+    }
+
+    /// Read what one relay holds for `filter`, page by page, the newest first. It is one of
+    /// those `left` to read.
+    async fn read_relay(&self, relay: &str, filter: &Filter, left: &AtomicUsize, reading: &Reading) {
+        let mut until = filter.until.map(|t| t.as_secs());
+        let mut refusals = 0;
+        let mut holds_some = false;
+        for _ in 0..MAX_PAGES {
+            let mut wanted = filter.clone().limit(wire::PAGE);
+            wanted.until = until.map(Timestamp::from_secs);
+            let page = self.read_page(relay, wanted, reading).await;
+            holds_some |= page.holds_some;
+            // How far back it went, if any further than the page before.
+            let back = page.oldest.filter(|oldest| until.is_none_or(|t| *oldest < t));
+            match (page.end, back) {
+                (End::Full, _) => return,
+                (End::Answered, _) if page.count < SHORT_PAGE => return reading.end(holds_some),
+                (End::Answered, back) => {
+                    // The second it stopped in may hold more, unless that is all this page
+                    // was of.
+                    let next = back.or_else(|| until?.checked_sub(1));
+                    until = next.filter(|t| filter.since.is_none_or(|since| *t >= since.as_secs()));
+                    if until.is_none() {
+                        return reading.end(holds_some);
+                    }
+                    refusals = 0;
+                }
+                (_, Some(back)) => {
+                    until = Some(back);
+                    refusals = 0;
+                }
+                (End::Refused | End::Away, None) if refusals < REFUSALS => {
+                    refusals += 1;
+                    // One that is away won't be back so soon.
+                    let is_passed_over = page.end == End::Away || reading.whole.borrow().is_some();
+                    if is_passed_over {
+                        left.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    tokio::time::sleep(REFUSED_PAUSE).await;
+                    if is_passed_over {
+                        left.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                (End::Away, None) => return,
+                (End::Refused | End::Late, None) => return reading.found().unsaid = true,
+            }
         }
-        events
+    }
+
+    async fn read_page(&self, relay: &str, filter: Filter, reading: &Reading) -> Page {
+        let mut heard = Instant::now();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut asked = Asked::new(self.shared());
+        asked.ask(relay, vec![filter], tx);
+        let mut whole = reading.whole.subscribe();
+        let mut page = Page { count: 0, oldest: None, holds_some: false, end: End::Late };
+        loop {
+            let mut by = heard + reading.limits.page;
+            let first_whole = *whole.borrow_and_update();
+            if let (Some(grace), Some(at)) = (reading.limits.grace, first_whole) {
+                by = by.min(heard.max(at) + grace);
+            }
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(QueryMsg::Event(event)) => {
+                        heard = Instant::now();
+                        page.holds_some = true;
+                        page.passed(event.created_at);
+                        if !reading.keep(*event) {
+                            page.end = End::Full;
+                            return page;
+                        }
+                    }
+                    Some(QueryMsg::False(at)) => page.passed(at),
+                    Some(QueryMsg::Eose) => {
+                        page.end = End::Answered;
+                        return page;
+                    }
+                    Some(QueryMsg::Refused) => {
+                        page.end = End::Refused;
+                        return page;
+                    }
+                    Some(QueryMsg::Away) | None => {
+                        page.end = End::Away;
+                        return page;
+                    }
+                },
+                Ok(()) = whole.changed() => {}
+                () = tokio::time::sleep_until(by) => return page,
+            }
+        }
     }
 
     /// Publish to relays, waiting for OK until timeout. A relay that answers
@@ -567,42 +910,17 @@ impl Pool {
         timeout: Duration,
     ) -> PublishResult {
         let deadline = Instant::now() + timeout;
-        let relays = normalize_all(relays);
-        let mut pending = Vec::with_capacity(relays.len());
-        {
-            let shared = self.shared();
-            let mut st = shared.lock();
-            for r in relays {
-                let (tx, rx) = oneshot::channel();
-                shared.send(
-                    &mut st,
-                    &r,
-                    Cmd::Publish {
-                        event: Box::new(event.clone()),
-                        tx,
-                    },
-                );
-                pending.push((r, rx));
-            }
-        }
+        let mut offered = Offered::new(self.shared(), event);
+        let pending: Vec<_> = normalize_all(relays).into_iter().map(|r| (offered.offer(&r, event), r)).collect();
 
         let mut result = PublishResult::default();
-        let mut timed_out = Vec::new();
-        for (r, rx) in pending {
+        for (rx, r) in pending {
             match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(Ok(()))) => result.accepted.push(r),
                 Ok(Ok(Err(reason))) => result.rejected.push((r, reason)),
                 Ok(Err(_)) => result.rejected.push((r, "relay task stopped".to_string())),
-                Err(_) => {
-                    result.rejected.push((r.clone(), "timeout".to_string()));
-                    timed_out.push(r);
-                }
+                Err(_) => result.rejected.push((r, "timeout".to_string())),
             }
-        }
-
-        let st = self.shared().lock();
-        for r in timed_out {
-            Shared::send_existing(&st, &r, Cmd::CancelPublish { id: event.id });
         }
         result
     }
@@ -617,42 +935,25 @@ impl Pool {
         event: &Event,
         timeout: Duration,
     ) -> Result<String, Vec<(String, String)>> {
-        use futures_util::stream::{FuturesUnordered, StreamExt};
-
         let deadline = Instant::now() + timeout;
-        let relays = normalize_all(relays);
-        let mut pending = FuturesUnordered::new();
-        {
-            let shared = self.shared();
-            let mut st = shared.lock();
-            for r in relays {
-                let (tx, rx) = oneshot::channel();
-                shared.send(
-                    &mut st,
-                    &r,
-                    Cmd::Publish {
-                        event: Box::new(event.clone()),
-                        tx,
-                    },
-                );
-                pending.push(async move { (r, rx.await) });
-            }
-        }
+        let mut offered = Offered::new(self.shared(), event);
+        let mut pending: FuturesUnordered<_> = normalize_all(relays)
+            .into_iter()
+            .map(|r| {
+                let rx = offered.offer(&r, event);
+                async move { (r, rx.await) }
+            })
+            .collect();
 
         let mut rejected = Vec::new();
         loop {
             match tokio::time::timeout_at(deadline, pending.next()).await {
                 Ok(Some((r, Ok(Ok(()))))) => {
-                    // The stragglers keep trying until the deadline, and are
-                    // then cancelled so a relay that never answers does not
-                    // hold its pending entry forever.
-                    let pool = self.clone();
-                    let id = event.id;
+                    // The stragglers keep trying until the deadline.
                     tokio::spawn(async move {
+                        let _offered = offered;
                         let mut pending = pending;
                         while let Ok(Some(_)) = tokio::time::timeout_at(deadline, pending.next()).await {}
-                        drop(pending);
-                        pool.cancel_publish(id);
                     });
                     return Ok(r);
                 }
@@ -660,21 +961,10 @@ impl Pool {
                 Ok(Some((r, Err(_)))) => rejected.push((r, "relay task stopped".to_string())),
                 Ok(None) => return Err(rejected),
                 Err(_) => {
-                    drop(pending);
-                    self.cancel_publish(event.id);
                     rejected.push(("*".to_string(), "timeout".to_string()));
                     return Err(rejected);
                 }
             }
-        }
-    }
-
-    /// Drop pending publishes of `id` that no caller is waiting on any more.
-    /// Entries another caller still awaits are left alone by the relay task.
-    fn cancel_publish(&self, id: EventId) {
-        let st = self.shared().lock();
-        for r in st.relays.keys() {
-            Shared::send_existing(&st, r, Cmd::CancelPublish { id });
         }
     }
 
@@ -695,33 +985,19 @@ impl Pool {
         let deadline = Instant::now() + timeout;
         let relays = normalize_all(relays);
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, QueryMsg)>();
-        let mut ids = Vec::with_capacity(relays.len());
-        {
-            let shared = self.shared();
-            let mut st = shared.lock();
-            for (i, r) in relays.iter().enumerate() {
-                let id = SubscriptionId::generate();
-                ids.push((r.clone(), id.clone()));
-                let (qtx, mut qrx) = mpsc::unbounded_channel::<QueryMsg>();
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    while let Some(msg) = qrx.recv().await {
-                        let done = msg.is_final();
-                        if tx.send((i, msg)).is_err() || done {
-                            break;
-                        }
+        let mut asked = Asked::new(self.shared());
+        for (i, r) in relays.iter().enumerate() {
+            let (qtx, mut qrx) = mpsc::unbounded_channel::<QueryMsg>();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = qrx.recv().await {
+                    let done = msg.is_final();
+                    if tx.send((i, msg)).is_err() || done {
+                        break;
                     }
-                });
-                shared.send(
-                    &mut st,
-                    r,
-                    Cmd::Query {
-                        id,
-                        filters: filters.clone(),
-                        tx: qtx,
-                    },
-                );
-            }
+                }
+            });
+            asked.ask(r, filters.clone(), qtx);
         }
         drop(tx);
 
@@ -731,7 +1007,8 @@ impl Pool {
         while remaining > 0 {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some((i, QueryMsg::Event(event)))) => per_relay[i].push(*event),
-                Ok(Some((i, QueryMsg::Done | QueryMsg::Eose))) => {
+                Ok(Some((_, QueryMsg::False(_)))) => {}
+                Ok(Some((i, QueryMsg::Refused | QueryMsg::Away | QueryMsg::Eose))) => {
                     remaining -= 1;
                     if !per_relay[i].is_empty() {
                         winner = std::mem::take(&mut per_relay[i]);
@@ -742,10 +1019,6 @@ impl Pool {
             }
         }
 
-        let st = self.shared().lock();
-        for (r, id) in ids {
-            Shared::send_existing(&st, &r, Cmd::CancelQuery { id });
-        }
         let mut seen = HashSet::new();
         winner.retain(|e| seen.insert(e.id));
         winner

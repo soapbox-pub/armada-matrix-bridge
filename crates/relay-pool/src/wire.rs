@@ -24,6 +24,24 @@ pub(crate) const WIRE_MAX_FILTERS: usize = 16;
 pub(crate) const WIRE_MAX_BYTES: usize = 96 * 1024;
 /// Authors per merged filter: ~16KB of hex.
 pub(crate) const AUTHORS_PER_FILTER: usize = 250;
+/// Events asked for where all there are is wanted. Unasked, ditto-relay sends its newest
+/// 100 (NIP-11, and tried, 2026-12-24). It allows 1000, but strfry 500, and a relay may
+/// refuse to be asked for more than it allows.
+pub(crate) const PAGE: usize = 500;
+
+/// Whether a filter holds an empty list, which nothing is in.
+pub(crate) fn asks_for_nothing(f: &Filter) -> bool {
+    f.ids.as_ref().is_some_and(|ids| ids.is_empty())
+        || f.authors.as_ref().is_some_and(|authors| authors.is_empty())
+        || f.kinds.as_ref().is_some_and(|kinds| kinds.is_empty())
+        || f.generic_tags.values().any(|values| values.is_empty())
+}
+
+/// Whether a filter asks for an event. `match_event` alone takes an empty list for
+/// none, and so everyone's events for a subscription to nobody's.
+pub(crate) fn asks_for(f: &Filter, event: &Event) -> bool {
+    !asks_for_nothing(f) && f.match_event(event, MatchEventOptions::default())
+}
 
 /// One filter on the wire, and the subscriptions it carries.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +77,10 @@ pub(crate) fn mergeable(f: &Filter) -> bool {
 /// carried one per community. Filters with no floor stay apart from those
 /// with one: merged, one new control subscription would replay the whole
 /// history of every other subscription in its bin.
+///
+/// With a floor, all there is from then on is wanted, and [`PAGE`] asks for it. Without
+/// one, the newest few will do: whoever wants a history whole reads it
+/// ([`crate::Pool::query_all`]).
 pub(crate) fn merge<'a>(entries: impl IntoIterator<Item = (&'a str, &'a Filter, Option<Timestamp>)>) -> Vec<Carried> {
     /// Kinds, and whether the group has a floor.
     type Key = (Option<Vec<u16>>, bool);
@@ -74,6 +96,7 @@ pub(crate) fn merge<'a>(entries: impl IntoIterator<Item = (&'a str, &'a Filter, 
         if !mergeable(f) {
             let mut f = f.clone();
             f.since = floor;
+            f.limit = f.limit.or(floor.map(|_| PAGE));
             out.push(Carried { filter: f, subs: BTreeSet::from([sub.to_owned()]) });
             continue;
         }
@@ -92,6 +115,7 @@ pub(crate) fn merge<'a>(entries: impl IntoIterator<Item = (&'a str, &'a Filter, 
                 f = f.kinds(kinds.iter().map(|k| Kind::from(*k)));
             }
             f.since = floor;
+            f.limit = floor.map(|_| PAGE);
             let subs = chunk.iter().flat_map(|(_, s)| s.iter().cloned()).collect();
             out.push(Carried { filter: f, subs });
         }
@@ -164,6 +188,8 @@ mod tests {
         let raised = merge([("a", &a, Some(Timestamp::from_secs(900))), ("b", &b, Some(Timestamp::from_secs(900)))]);
         assert_eq!(raised.len(), 1);
         assert_eq!(raised[0].filter.since, Some(Timestamp::from_secs(900)));
+        assert_eq!(raised[0].filter.limit, Some(PAGE), "all since then is wanted");
+        assert!(merged.iter().all(|m| m.filter.limit.is_some() == m.filter.since.is_some()));
         // A floor never lowers a filter's own since.
         let kept = merge([("b", &b, Some(Timestamp::from_secs(100)))]);
         assert_eq!(kept[0].filter.since, Some(Timestamp::from_secs(500)));
@@ -188,6 +214,17 @@ mod tests {
             }
         }
         assert_eq!(carried, authors.into_iter().collect());
+    }
+
+    #[test]
+    fn an_empty_list_asks_for_nothing() {
+        let event = EventBuilder::new(Kind::TextNote, "").finalize(&Keys::generate()).unwrap();
+        let any = Filter::new().kind(Kind::TextNote);
+        assert!(asks_for(&any, &event) && !asks_for_nothing(&any));
+        let none = Vec::<PublicKey>::new();
+        for f in [any.clone().authors(none), any.clone().ids(Vec::<EventId>::new()), Filter::new().kinds(Vec::<Kind>::new())] {
+            assert!(!asks_for(&f, &event) && asks_for_nothing(&f), "{f:?}");
+        }
     }
 
     #[test]

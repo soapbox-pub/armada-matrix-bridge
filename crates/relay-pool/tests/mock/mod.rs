@@ -19,7 +19,32 @@ pub struct Log {
     pub reqs: Vec<(String, Vec<Filter>)>,
     /// Pubkeys that authenticated successfully, in order.
     pub authed: Vec<PublicKey>,
+    /// AUTH messages received, good or not.
+    pub auths: usize,
+    /// The most REQs open at once on one connection, those still to be answered included.
+    pub most_open: usize,
     pub connections: usize,
+}
+
+/// What a relay does differently from a plain one.
+#[derive(Clone, Default)]
+pub struct Manners {
+    /// The most events sent for a filter: when it doesn't ask for a number, and when it
+    /// asks for more.
+    pub caps: Option<(usize, usize)>,
+    /// Sends all it has, whatever is asked for.
+    pub deaf: bool,
+    /// What it sends as its AUTH challenge.
+    pub challenge: Option<String>,
+}
+
+/// An answer that stops after so many events, without an EOSE: the connection is
+/// dropped there, or left open, or the REQ closed.
+#[derive(Clone, Copy)]
+pub enum Failure {
+    Cut(usize),
+    Stall(usize),
+    Close(usize),
 }
 
 pub struct MockRelay {
@@ -30,7 +55,10 @@ pub struct MockRelay {
     kill: watch::Sender<u64>,
     refuse: Arc<Mutex<(usize, String)>>,
     delay: Arc<Mutex<std::time::Duration>>,
+    failure: Arc<Mutex<Option<Failure>>>,
+    page_failure: Arc<Mutex<Option<(usize, Failure)>>>,
     open: Arc<Mutex<usize>>,
+    manners: Arc<Mutex<Manners>>,
 }
 
 impl MockRelay {
@@ -43,7 +71,10 @@ impl MockRelay {
         let (kill, _) = watch::channel(0);
         let refuse = Arc::new(Mutex::new((0, String::new())));
         let delay = Arc::new(Mutex::new(std::time::Duration::ZERO));
+        let failure = Arc::new(Mutex::new(None));
+        let page_failure = Arc::new(Mutex::new(None));
         let open = Arc::new(Mutex::new(0));
+        let manners = Arc::new(Mutex::new(Manners::default()));
         let relay = MockRelay {
             url: url.clone(),
             log: log.clone(),
@@ -52,7 +83,10 @@ impl MockRelay {
             kill: kill.clone(),
             refuse: refuse.clone(),
             delay: delay.clone(),
+            failure: failure.clone(),
+            page_failure: page_failure.clone(),
             open: open.clone(),
+            manners: manners.clone(),
         };
         tokio::spawn(async move {
             loop {
@@ -69,7 +103,10 @@ impl MockRelay {
                     live_tx: live.clone(),
                     refuse: refuse.clone(),
                     delay: delay.clone(),
+                    failure: failure.clone(),
+                    page_failure: page_failure.clone(),
                     open: open.clone(),
+                    manners: manners.lock().unwrap().clone(),
                 };
                 tokio::spawn(async move {
                     if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
@@ -104,6 +141,21 @@ impl MockRelay {
     /// Answer every REQ only after `delay`, like a relay under load.
     pub fn answer_after(&self, delay: std::time::Duration) {
         *self.delay.lock().unwrap() = delay;
+    }
+
+    /// Fail the next answer to a standing REQ.
+    pub fn fail_next_answer(&self, failure: Failure) {
+        *self.failure.lock().unwrap() = Some(failure);
+    }
+
+    /// Fail one of the next answers to a query, after `well` that go well.
+    pub fn fail_page(&self, well: usize, failure: Failure) {
+        *self.page_failure.lock().unwrap() = Some((well, failure));
+    }
+
+    /// How it behaves from its next connection on.
+    pub fn behave(&self, manners: Manners) {
+        *self.manners.lock().unwrap() = manners;
     }
 
     /// Drop every open connection.
@@ -148,7 +200,10 @@ struct Ctx {
     kill: watch::Receiver<u64>,
     refuse: Arc<Mutex<(usize, String)>>,
     delay: Arc<Mutex<std::time::Duration>>,
+    failure: Arc<Mutex<Option<Failure>>>,
+    page_failure: Arc<Mutex<Option<(usize, Failure)>>>,
     open: Arc<Mutex<usize>>,
+    manners: Manners,
 }
 
 fn standing(id: &str) -> bool {
@@ -177,7 +232,7 @@ impl Ctx {
             let _ = out_tx.send(m.as_json());
         };
 
-        let challenge = SubscriptionId::generate().to_string();
+        let challenge = self.manners.challenge.clone().unwrap_or_else(|| SubscriptionId::generate().to_string());
         if self.require_auth {
             send(RelayMessage::auth(challenge.clone()));
         }
@@ -205,6 +260,7 @@ impl Ctx {
                     };
                     match cmsg {
                         ClientMessage::Auth(event) => {
+                            self.log.lock().unwrap().auths += 1;
                             let ok = event.verify().is_ok()
                                 && nip42::is_valid_auth_event(&event, &self.url, &challenge);
                             if ok {
@@ -252,14 +308,59 @@ impl Ctx {
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
-                            let stored: Vec<Event> = self.store.lock().unwrap().clone();
-                            for ev in stored.into_iter().filter(|e| matches(&filters, e)) {
+                            let mut stored: Vec<Event> = self.store.lock().unwrap().clone();
+                            // NIP-01: the newest first, and the lowest id of one second.
+                            stored.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+                            if !self.manners.deaf {
+                                let mut sent = HashSet::new();
+                                for f in &filters {
+                                    let most = match (self.manners.caps, f.limit) {
+                                        (Some((_, most)), Some(asked)) => asked.min(most),
+                                        (Some((most, _)), None) => most,
+                                        (None, asked) => asked.unwrap_or(usize::MAX),
+                                    };
+                                    let one = std::slice::from_ref(f);
+                                    sent.extend(stored.iter().filter(|e| matches(one, e)).take(most).map(|e| e.id));
+                                }
+                                stored.retain(|e| sent.contains(&e.id));
+                            }
+                            let failure = if standing(&id) {
+                                self.failure.lock().unwrap().take()
+                            } else {
+                                let mut failure = self.page_failure.lock().unwrap();
+                                match &mut *failure {
+                                    Some((well, _)) if *well > 0 => {
+                                        *well -= 1;
+                                        None
+                                    }
+                                    _ => failure.take().map(|(_, failure)| failure),
+                                }
+                            };
+                            let most = match failure {
+                                Some(Failure::Cut(n) | Failure::Stall(n) | Failure::Close(n)) => n,
+                                None => usize::MAX,
+                            };
+                            for ev in stored.into_iter().take(most) {
                                 send(RelayMessage::event(SubscriptionId::new(&id), ev));
                             }
-                            send(RelayMessage::eose(SubscriptionId::new(&id)));
+                            match failure {
+                                Some(Failure::Cut(_)) => {
+                                    // Written before the connection goes.
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                    break;
+                                }
+                                Some(Failure::Stall(_)) => {}
+                                Some(Failure::Close(_)) => {
+                                    send(RelayMessage::closed(SubscriptionId::new(&id), "error: too slow"));
+                                    continue;
+                                }
+                                None => send(RelayMessage::eose(SubscriptionId::new(&id))),
+                            }
                             if subs.insert(id.clone(), filters).is_none() && standing(&id) {
                                 *self.open.lock().unwrap() += 1;
                             }
+                            let mut log = self.log.lock().unwrap();
+                            log.most_open = log.most_open.max(subs.len());
                         }
                         ClientMessage::Close(id) => {
                             if subs.remove(id.as_str()).is_some() && standing(id.as_str()) {
