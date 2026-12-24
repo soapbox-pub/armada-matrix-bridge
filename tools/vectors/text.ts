@@ -1,6 +1,6 @@
-// Generates vectors for what a message's text and tags draw: code, shared times
-// and custom emoji, read by Armada's own code. Deterministic, so a rerun changes
-// only what Armada changed.
+// Generates vectors for what a message's text and tags draw (code, named links,
+// shared times, custom emoji and files) and which reactions are shown, read by
+// Armada's own code. Deterministic, so a rerun changes only what Armada changed.
 //
 //   bun tools/vectors/text.ts > crates/concord/tests/vectors/text.json
 //
@@ -13,9 +13,13 @@ const ARMADA = process.env.ARMADA ?? `${homedir()}/Projects/armada`;
 (globalThis as any).__ARMADA_BUILD_CONFIG__ = {};
 const lib = (m: string) => import(`${ARMADA}/src/${m}.ts`);
 
-const { withoutCode } = await lib("lib/markdown");
+const { splitMarkdownLinks, withoutCode } = await lib("lib/markdown");
 const spans = await lib("lib/textSpans/spans");
 const emoji = await lib("concord/lib/emojiSet");
+const { attachmentImetas, withEditedAttachments } = await lib("lib/editedAttachments");
+const { isTextSpanTag, withTextSpanTags } = await lib("lib/textSpans/tags");
+const { isSupportedEncryption, parseImetaMap } = await lib("lib/imeta");
+const { isRenderableReaction } = await lib("concord/lib/reactionContent");
 
 // A small seeded generator (mulberry32): random cases, the same ones each run.
 let state = 0x5eed;
@@ -138,13 +142,74 @@ const rumors = [many, ...Array.from({ length: 300 }, () => some(TAGS, 8))].map((
     sealed: named([...sealed.values()].flatMap((e: any) => emoji.emojiTags({ shortcode: e.shortcode, image: e.pointer, m: e.m }))),
     plain: named([...plain].map(([code, at]) => ["emoji", code, at])),
     rejected: [...rejected],
+    attached: named(attachmentImetas(tags)),
   };
 });
-const edits = [
+const edited = [
   { original: many, edit: [["emoji", "a", url(1)], imeta(1)], text: many.filter((t) => t[0] === "emoji").map((t) => `:${t[1]}:`).join("") },
   ...Array.from({ length: 300 }, () => ({ original: some(TAGS, 8), edit: some(TAGS, 6), text: some(TEXT, 7).join("") })),
-].map(({ original, edit, text }) => ({ original: named(original), edit: named(edit), text, tags: named(emoji.withEditedEmoji(original, edit, text)) }));
+];
+
+// ---- named links ------------------------------------------------------------
+const LINKS = ["[", "[", "[é", "]", "(", ")", "](https://x.example/a)", "](https://x.example/b)", "](<https://x.example/(c>)", "[d](https://x.example/", "(e)", "\\", "\\\\", "!", "\n", " ", "🌈"];
+// Each as `<name|address>`, and an image as its address alone.
+const links = [
+  "[a](https://x.example)[b](https://x.example/(c)))d",
+  "\\![a](https://x.example/) \\\\![a](https://x.example/) !\\[a](https://x.example/)",
+  "[a [b](https://x.example/) [](https://x.example/) [c](<https://x.example/(>) [d](ftp://x.example)",
+  ...Array.from({ length: 400 }, () => some(LINKS, 12).join("")),
+].map((text) => ({
+  text,
+  shown: splitMarkdownLinks(text).map((part: any) => (part.type === "text" ? part.value : `<${part.text}|${part.url}>`)).join(""),
+}));
+
+// ---- files ------------------------------------------------------------------
+const base64 = (n: number, bytes: number) => Buffer.from(hex(n, bytes * 2), "hex").toString("base64");
+const FIELDS = [
+  "url https://x.example/1", "url https://x.example/2", "url ", "url", "m image/png", "m text/plain; charset=utf-8", "name a b.png", "name ", "name",
+  "content-warning", "content-warning ", "content-warning gore, sorry", "content-warnings x", "alt a cat", "dim 3x4",
+  "encryption-algorithm aes-gcm", "encryption-algorithm AES-GCM", "encryption-algorithm aes-gcm", "encryption-algorithm chacha20", "encryption-algorithm ", "encryption-algorithm",
+  `decryption-key ${hex(1, 64)}`, `decryption-key ${hex(2, 64).toUpperCase()} `, `decryption-key ${base64(3, 32)}`, `decryption-key ${base64(4, 32).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_")}`,
+  `decryption-key ${hex(5, 62)}`, "decryption-key ", "decryption-key not a key",
+  `decryption-nonce ${hex(1, 32)}`, `decryption-nonce ${hex(2, 24)}`, `decryption-nonce ${base64(3, 16)}`, `decryption-nonce ${base64(4, 12)}`, `decryption-nonce ${hex(5, 16)}`, "decryption-nonce ?",
+  `ox ${hex(1, 64)}`, `ox ${hex(2, 64).toUpperCase()}`, "ox 12",
+];
+// Each as its address, type, name, whether it is covered, and the key it opens with:
+// "" when it is encrypted but can't be opened.
+const files = [
+  ["url https://x.example/1", "encryption-algorithm aes-gcm", `decryption-key ${hex(1, 64)}`, `decryption-nonce ${hex(1, 32)}`, `ox ${hex(2, 64).toUpperCase()}`],
+  ["url https://x.example/1", "encryption-algorithm AES-GCM", `decryption-key ${base64(3, 32)}`, `decryption-nonce ${base64(4, 12)}`, "content-warning"],
+  ...Array.from({ length: 300 }, () => ["url https://x.example/3", ...some(FIELDS, 14)]),
+].map((fields) => {
+  const [file] = parseImetaMap([["imeta", ...fields]]).values();
+  if (!file) return { fields };
+  const key = isSupportedEncryption(file.encryption) ? `${file.encryption.key}:${file.encryption.nonce}` : file.encryption && "";
+  return { fields, read: [file.url, file.mime ?? null, file.name ?? null, file.spoiler ?? false, key ?? null, file.encryption?.ox ?? null] };
+});
+
+// ---- reactions --------------------------------------------------------------
+const REACTIONS = ["+", "-", ":", "a", "Z", "9", "_", "~", " ", "\u00a0", "\u200b", "👍", "\uFE0F", "👩‍🚀", "://", "\n", "é", "x".repeat(11), "x".repeat(45)];
+// A Channel also drops one that says nothing.
+const reactions = [
+  "", "+", "-", ":a:", "::", ":a", ":é:", ":a b:", `:${"x".repeat(48)}:`, `:${"x".repeat(49)}:`, "x".repeat(12), "x".repeat(13), "👍".repeat(12), "👍".repeat(13), "http://x", "a\u0085b", "\uFEFF",
+  ...Array.from({ length: 200 }, () => some(REACTIONS, 5).join("")),
+].map((content) => [content, content !== "" && isRenderableReaction(content)]);
+
+// ---- edits ------------------------------------------------------------------
+// One that names no attachment may still say that there are none.
+const NONE = [["imeta"], ["imeta"], ["imeta", ""], ["imeta", "url"], ["imeta", "url "]];
+const SPANS = [["color", "0", "1", "rainbow"], ["color", "1", "3", "solid", "#ff0000"], ["time", "0", "2", "0", "R"], ["time"]];
+const edits = [
+  ...edited,
+  ...Array.from({ length: 150 }, () => ({ original: some(TAGS, 8), edit: [...some(TAGS, 2), ...some(NONE, 2)], text: some(TEXT, 7).join("") })),
+  ...Array.from({ length: 50 }, () => ({ original: [...some(SPANS, 3), ...some(TAGS, 3)], edit: [...some(SPANS, 3), ...some(TAGS, 2)], text: some(TEXT, 7).join("") })),
+].map(({ original, edit, text }) => ({
+  original: named(original),
+  edit: named(edit),
+  text,
+  tags: named(withTextSpanTags(emoji.withEditedEmoji(withEditedAttachments(original, edit), edit, text), edit.filter(isTextSpanTag))),
+}));
 
 const line = (v: unknown) => `    ${JSON.stringify(v)}`;
 const list = (name: string, cases: unknown[]) => `  ${JSON.stringify(name)}: [\n${cases.map(line).join(",\n")}\n  ]`;
-console.log(`{\n${[list("code", code), list("utc", utc), list("sent", sent), list("received", received), list("pool", pool), list("rumors", rumors), list("edits", edits)].join(",\n")}\n}`);
+console.log(`{\n${[list("code", code), list("utc", utc), list("sent", sent), list("received", received), list("pool", pool), list("rumors", rumors), list("edits", edits), list("links", links), list("files", files), list("reactions", reactions)].join(",\n")}\n}`);

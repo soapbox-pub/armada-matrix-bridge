@@ -174,6 +174,24 @@ fn referenced_event_ids(content: &str) -> Vec<String> {
     out
 }
 
+/// What a `/me` message starts with, which Armada shows as its author's action. The
+/// first character isn't seen, and can't be typed by mistake.
+pub const ACTION_PREFIX: &str = "\u{200B}/me ";
+
+/// What the author of a `/me` message does, if it is one.
+pub fn action(content: &str) -> Option<&str> {
+    content.strip_prefix(ACTION_PREFIX)
+}
+
+/// Whether Armada shows a reaction that says `content`: a `:shortcode:`, or at most
+/// twelve characters without white space or an address.
+pub fn reaction_shown(content: &str) -> bool {
+    let code = content.strip_prefix(':').and_then(|c| c.strip_suffix(':'));
+    let named = code.is_some_and(|c| (1..=48).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"_~+-".contains(&b)));
+    let short = (1..=12).contains(&content.chars().count()) && !content.contains(char::is_whitespace) && !content.contains("://");
+    named || short
+}
+
 /// Whether a rumor kind is something a timeline shows as a row.
 pub fn is_visible_kind(kind: u16) -> bool {
     matches!(kind, kinds::MESSAGE | kinds::COMMENT | kinds::POLL)

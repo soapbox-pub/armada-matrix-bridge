@@ -282,7 +282,7 @@ fn lower_hex(s: &str) -> bool {
 impl Picture {
     /// The picture of an image just encrypted under `key` and uploaded (Armada `communityPictureTags`).
     pub fn new(url: &str, mime: &str, x: &str, ox: &str, key: &crate::media::MediaKey, fallbacks: &[String]) -> Picture {
-        let (hex_key, nonce) = (hex::encode(key.key), hex::encode(key.nonce));
+        let (hex_key, nonce) = (hex::encode(key.key), hex::encode(&key.nonce));
         let mut imeta = vec![
             "imeta".to_owned(),
             format!("url {url}"),
@@ -917,7 +917,7 @@ mod nickname_tests {
     }
 
     fn pic(url: &str) -> Vec<Vec<String>> {
-        let key = crate::media::MediaKey { key: [0x33; 32], nonce: [0x44; 16] };
+        let key = crate::media::MediaKey { key: [0x33; 32], nonce: vec![0x44; 16] };
         Picture::new(url, "image/webp", &"11".repeat(32), &"22".repeat(32), &key, &[]).tags
     }
 

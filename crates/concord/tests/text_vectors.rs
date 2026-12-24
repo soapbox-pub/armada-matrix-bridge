@@ -1,8 +1,10 @@
-//! What a message's text and tags draw, against Armada's own reading of the
-//! same ones (`tools/vectors/text.ts`).
+//! What a message's text and tags draw, and which reactions are shown, against
+//! Armada's own reading of the same ones (`tools/vectors/text.ts`).
 
-use concord::emoji::{EMOJI_PER_MESSAGE_MAX, attachment_imetas, read_rumor_emoji, with_edited_emoji};
-use concord::markdown::{code_ranges, within};
+use concord::chat::reaction_shown;
+use concord::emoji::{EMOJI_PER_MESSAGE_MAX, attachment_imetas, edited_tags, read_rumor_emoji};
+use concord::markdown::{code_ranges, named_links, within};
+use concord::media::Imeta;
 use concord::times::{read_times, take_times, utc_text};
 use serde_json::{Value, json};
 
@@ -31,6 +33,22 @@ fn code_is_where_armada_sees_it() {
         // Armada blanks code out, a space for each UTF-16 unit.
         let blanked: String = src.char_indices().map(|(at, c)| if c != '\n' && within(&code, at) { " ".repeat(c.len_utf16()) } else { c.to_string() }).collect();
         assert_eq!(blanked, text(case, "without"), "{src:?}");
+    }
+}
+
+#[test]
+fn links_with_a_name_are_where_armada_sees_them() {
+    for case in cases(&vectors(), "links") {
+        let src = text(case, "text");
+        let mut shown = String::new();
+        let mut last = 0;
+        for link in named_links(src, 0..src.len()) {
+            let url = &src[link.url];
+            shown += &src[last..link.at.start];
+            shown += &if link.image { url.to_owned() } else { format!("<{}|{url}>", &src[link.name]) };
+            last = link.at.end;
+        }
+        assert_eq!(shown + &src[last..], text(case, "shown"), "{src:?}");
     }
 }
 
@@ -71,15 +89,38 @@ fn emoji_read_as_armada_does() {
         assert_eq!(emoji.sealed.iter().flat_map(|e| e.to_tags()).collect::<Vec<_>>(), tags(&v, &case["sealed"]), "{rumor:?}");
         assert_eq!(emoji.plain.iter().map(|(code, url)| vec!["emoji".to_owned(), code.clone(), url.clone()]).collect::<Vec<_>>(), tags(&v, &case["plain"]), "{rumor:?}");
         assert_eq!(json!(emoji.rejected), case["rejected"], "{rumor:?}");
-        // Only what reads as an encrypted emoji stops being an attachment.
-        let drawn = |t: &[String]| emoji.sealed.iter().any(|e| t.contains(&format!("url {}", e.url)));
-        assert_eq!(attachment_imetas(&rumor).len(), rumor.iter().filter(|t| t[0] == "imeta" && !drawn(t)).count(), "{rumor:?}");
-    }
-    for case in cases(&v, "edits") {
-        let (original, edit) = (tags(&v, &case["original"]), tags(&v, &case["edit"]));
-        assert_eq!(with_edited_emoji(&original, &edit, text(case, "text")), tags(&v, &case["tags"]), "{case}");
+        assert_eq!(attachment_imetas(&rumor).into_iter().cloned().collect::<Vec<_>>(), tags(&v, &case["attached"]), "{rumor:?}");
     }
     assert_eq!(read_rumor_emoji(&tags(&v, &cases(&v, "rumors")[0]["tags"])).sealed.len(), EMOJI_PER_MESSAGE_MAX);
+}
+
+#[test]
+fn an_edit_changes_the_tags_as_on_armada() {
+    let v = vectors();
+    for case in cases(&v, "edits") {
+        let (original, edit) = (tags(&v, &case["original"]), tags(&v, &case["edit"]));
+        assert_eq!(edited_tags(&original, &edit, text(case, "text")), tags(&v, &case["tags"]), "{case}");
+    }
+}
+
+#[test]
+fn files_read_as_armada_does() {
+    for case in cases(&vectors(), "files") {
+        let tag: Vec<String> = std::iter::once("imeta".into()).chain(case["fields"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_owned())).collect();
+        let read = Imeta::parse(&tag).map(|file| {
+            let key = file.encryption.map(|key| if key.nonce.is_empty() { String::new() } else { format!("{}:{}", concord::to_hex(&key.key), concord::to_hex(&key.nonce)) });
+            // Armada keeps the hash only of a file it is to decrypt.
+            json!([file.url, file.mime, file.name, file.spoiler, key, file.ox.filter(|_| key.is_some())])
+        });
+        assert_eq!(read.unwrap_or_default(), case["read"], "{tag:?}");
+    }
+}
+
+#[test]
+fn reactions_are_shown_where_armada_shows_them() {
+    for case in cases(&vectors(), "reactions") {
+        assert_eq!(json!(reaction_shown(case[0].as_str().unwrap())), case[1], "{case}");
+    }
 }
 
 #[test]

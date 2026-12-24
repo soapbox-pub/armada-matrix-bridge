@@ -26,6 +26,7 @@ pub mod media;
 pub mod mentions;
 pub mod nip44;
 pub mod rank;
+pub mod reader;
 pub mod rekey;
 pub mod roles;
 pub mod roster;

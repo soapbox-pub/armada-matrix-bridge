@@ -44,7 +44,7 @@ impl SealedEmoji {
                 format!("m {}", self.mime),
                 "encryption-algorithm aes-gcm".into(),
                 format!("decryption-key {}", hex::encode(self.key.key)),
-                format!("decryption-nonce {}", hex::encode(self.key.nonce)),
+                format!("decryption-nonce {}", hex::encode(&self.key.nonce)),
                 format!("ox {}", self.ox),
             ],
         ]
@@ -65,6 +65,24 @@ pub struct RumorEmoji {
 /// A shortcode in the Emoji Set's alphabet: 1 to 32 of `0-9A-Za-z_-`.
 pub fn is_shortcode(s: &str) -> bool {
     (1..=32).contains(&s.len()) && s.bytes().all(is_shortcode_byte)
+}
+
+/// A shortcode for an emoji that is called `name` elsewhere, and that is none of those
+/// `taken`. Armada looks for styles before it does for emoji, and finds none at a `_`
+/// between two letters or digits.
+pub fn shortcode(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let words = name.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').map(|word| word.trim_matches('-')).filter(|word| !word.is_empty());
+    let name = words.collect::<Vec<_>>().join("_");
+    let name = if name.is_empty() { "emoji" } else { &name };
+    let cut = |len: usize| name[..name.len().min(len)].trim_end_matches(['_', '-']);
+    // Two of one name are told apart by a number.
+    let mut code = cut(32).to_owned();
+    let mut n = 1;
+    while taken(&code) {
+        n += 1;
+        code = format!("{}_{n}", cut(28));
+    }
+    code
 }
 
 /// A byte of a shortcode as Armada finds one between colons.
@@ -135,7 +153,7 @@ fn sealed(shortcode: &str, url: &str, metas: &[HashMap<&str, &str>]) -> Option<S
     let [fields] = metas else { return None };
     let field = |name: &str| fields.get(name).copied();
     let mime = field("m").filter(|m| EMOJI_MIMES.contains(m))?;
-    let (key, nonce, ox) = (lower_hex(field("decryption-key")?)?, lower_hex(field("decryption-nonce")?)?, field("ox")?);
+    let (key, nonce, ox) = (lower_hex(field("decryption-key")?)?, lower_hex::<16>(field("decryption-nonce")?)?.to_vec(), field("ox")?);
     lower_hex::<32>(ox)?;
     if field("encryption-algorithm") != Some("aes-gcm") || !is_shortcode(shortcode) || url.encode_utf16().count() > EMOJI_URL_MAX {
         return None;
@@ -150,12 +168,17 @@ impl RumorEmoji {
     fn describes(&self, tag: &[String]) -> bool {
         is_named(tag, "imeta") && self.sealed.iter().any(|e| e.url == imeta_url(tag))
     }
+
+    /// Whether `tag`, beside these, is an `imeta` naming an attachment.
+    fn attaches(&self, tag: &[String]) -> bool {
+        is_named(tag, "imeta") && imeta_fields(tag).contains_key("url") && !self.describes(tag)
+    }
 }
 
 /// The `imeta` tags describing a rumor's attachments, none of them an emoji's.
 pub fn attachment_imetas(tags: &[Vec<String>]) -> Vec<&Vec<String>> {
     let emoji = read_rumor_emoji(tags);
-    tags.iter().filter(|t| is_named(t, "imeta") && !emoji.describes(t)).collect()
+    tags.iter().filter(|t| emoji.attaches(t)).collect()
 }
 
 /// Every `:shortcode:` in `text` and where, as Armada finds them: left to
@@ -174,13 +197,34 @@ pub fn shortcodes(text: &str) -> Vec<(Range<usize>, &str)> {
     out
 }
 
-/// A message's tags once an edit to `text` applies (CORD-04 §11): its emoji are
-/// the edit's, then the original's for each shortcode the edit doesn't name and
-/// the text still shows, so an edit from a client that tags none loses none. The
-/// rest stays as sent. Only emoji that read are taken from the edit, none whose
-/// image is one of the original's attachments, and none past a message's cap,
-/// whose `imeta` would read as an attachment.
-pub fn with_edited_emoji(original: &[Vec<String>], edit: &[Vec<String>], text: &str) -> Vec<Vec<String>> {
+/// A message's tags once an edit to `text`, tagged `edit`, applies. A message's edits
+/// apply in order, each to what the last left. Its colours and times are the edit's alone:
+/// they say where in its text each is.
+pub fn edited_tags(original: &[Vec<String>], edit: &[Vec<String>], text: &str) -> Vec<Vec<String>> {
+    let is_span = |tag: &&Vec<String>| is_named(tag, "color") || is_named(tag, "time");
+    let mut tags = with_edited_emoji(&with_edited_attachments(original, edit), edit, text);
+    tags.retain(|tag| !is_span(&tag));
+    tags.extend(edit.iter().filter(is_span).cloned());
+    tags
+}
+
+/// Its attachments: those the edit names, `["imeta"]` alone being none at all, or the
+/// original's when it doesn't name any.
+fn with_edited_attachments(original: &[Vec<String>], edit: &[Vec<String>]) -> Vec<Vec<String>> {
+    let named = attachment_imetas(edit);
+    if named.is_empty() && !edit.iter().any(|t| t.len() == 1 && is_named(t, "imeta")) {
+        return original.to_vec();
+    }
+    let before = read_rumor_emoji(original);
+    original.iter().filter(|t| !before.attaches(t)).chain(named).cloned().collect()
+}
+
+/// Its emoji (CORD-04 §11): the edit's, then the original's for each shortcode the edit
+/// doesn't name and the text still shows, so an edit from a client that tags none loses
+/// none. The rest stays as sent. Only emoji that read are taken from the edit, none whose
+/// image is one of the message's attachments, and none past a message's cap, whose
+/// `imeta` would read as an attachment.
+fn with_edited_emoji(original: &[Vec<String>], edit: &[Vec<String>], text: &str) -> Vec<Vec<String>> {
     let changed = read_rumor_emoji(edit);
     let named: HashSet<&str> =
         changed.sealed.iter().map(|e| &e.shortcode).chain(changed.plain.iter().map(|(code, _)| code)).chain(&changed.rejected).map(String::as_str).collect();
@@ -206,4 +250,31 @@ pub fn with_edited_emoji(original: &[Vec<String>], edit: &[Vec<String>], text: &
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shortcode_is_no_style_and_no_others() {
+        let long = "x".repeat(40);
+        for (name, code) in [
+            ("party_parrot", "party_parrot"),
+            (":toad hype:", "toad_hype"),
+            ("cat-1", "cat-1"),
+            ("pepe__sad", "pepe_sad"),
+            (":(wave):", "wave"),
+            ("_a-_b_", "a_b"),
+            ("___", "emoji"),
+            (&long, &long[..32]),
+            (&format!("{}_y", &long[..31]), &long[..31]),
+        ] {
+            assert_eq!(shortcode(name, |_| false), code);
+            assert!(is_shortcode(code));
+        }
+        let taken = ["cat", "cat_2"];
+        assert_eq!(shortcode("cat", |code| taken.contains(&code)), "cat_3");
+        assert_eq!(shortcode(&format!("{}_y", &long[..27]), |code| !code.contains("_2")), format!("{}_2", &long[..27]));
+    }
 }
