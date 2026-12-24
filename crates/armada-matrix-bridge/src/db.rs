@@ -556,8 +556,11 @@ impl Db {
 
     // ── Cursors, invites, management rooms ──────────────────────────────────
 
+    /// The newest event taken in under `scope`, from any relay. A relay's row
+    /// moves only when it delivers something first, so the oldest of them can
+    /// be months behind one that is merely slower.
     pub async fn cursor(&self, scope: &str) -> Result<Option<u64>> {
-        Ok(self.one("SELECT MIN(newest) FROM cursors WHERE scope = $1", &[&scope]).await?.and_then(|r| r.get::<_, Option<i64>>(0)).map(|n| n as u64))
+        Ok(self.one("SELECT MAX(newest) FROM cursors WHERE scope = $1", &[&scope]).await?.and_then(|r| r.get::<_, Option<i64>>(0)).map(|n| n as u64))
     }
 
     pub async fn bump_cursor(&self, scope: &str, relay: &str, newest: u64) -> Result<()> {

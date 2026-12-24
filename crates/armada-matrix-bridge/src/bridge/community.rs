@@ -845,7 +845,9 @@ impl Community {
             if let Err(e) = super::to_matrix::handle_backfill(self, event).await {
                 tracing::debug!(community = %self.id, error = %format!("{e:#}"), "a caught-up post failed");
             }
-            self.chat_cursor = Some(created.max(self.chat_cursor.unwrap_or(0)));
+            if let Some(moved) = advanced(self.chat_cursor, created, now_ms() / 1000) {
+                self.chat_cursor = Some(moved);
+            }
         }
     }
 
@@ -1779,9 +1781,9 @@ impl Community {
             PlaneSub::Chat => {
                 let created = event.created_at.as_secs();
                 let res = super::to_matrix::handle(self, event).await;
-                if created > self.chat_cursor.unwrap_or(0) {
-                    self.chat_cursor = Some(created);
-                    let _ = self.b.db.bump_cursor(&format!("{}:chat", self.id), &relay, created).await;
+                if let Some(moved) = advanced(self.chat_cursor, created, now_ms() / 1000) {
+                    self.chat_cursor = Some(moved);
+                    let _ = self.b.db.bump_cursor(&format!("{}:chat", self.id), &relay, moved).await;
                 }
                 res
             }
@@ -1801,6 +1803,14 @@ impl Community {
             }
         }
     }
+}
+
+/// Where the chat cursor moves to on a wrap dated `created`, if it does. Never
+/// past now: one wrap dated ahead would have every later read skip what came
+/// before it.
+fn advanced(cursor: Option<u64>, created: u64, now: u64) -> Option<u64> {
+    let at = created.min(now);
+    (at > cursor.unwrap_or(0)).then_some(at)
 }
 
 /// One wrap a second: a large Channel leaves the relays without flooding them.
@@ -1942,7 +1952,7 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     // the pool never sends an event twice.
     let (tx, rx) = mpsc::unbounded_channel();
     b.insert_handle(&c.id, CommunityHandle { id: c.id.clone(), tx }).await;
-    c.chat_cursor = b.db.cursor(&format!("{}:chat", c.id)).await.ok().flatten();
+    c.chat_cursor = b.db.cursor(&format!("{}:chat", c.id)).await.ok().flatten().map(|at| at.min(now_ms() / 1000));
     for p in portals {
         b.register_room(&p.room_id, &c.id).await;
         c.portals.insert(p.channel_id.clone(), p);
@@ -2086,6 +2096,15 @@ mod tests {
         assert_eq!(minutes(6), 320);
         assert_eq!(minutes(7), 360);
         assert_eq!(minutes(u32::MAX), 360);
+    }
+
+    #[test]
+    fn the_chat_cursor_only_moves_forward_and_never_past_now() {
+        assert_eq!(advanced(None, 100, 1_000), Some(100));
+        assert_eq!(advanced(Some(100), 200, 1_000), Some(200));
+        assert_eq!(advanced(Some(200), 100, 1_000), None);
+        assert_eq!(advanced(Some(200), u64::MAX, 1_000), Some(1_000));
+        assert_eq!(advanced(Some(1_000), u64::MAX, 1_000), None);
     }
 
     // A Grant and the key it entitles are sent together, and the key often
