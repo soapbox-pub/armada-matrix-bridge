@@ -4,10 +4,22 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use axum::body::Bytes;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use crate::net::{Fetched, read_whole};
+
+/// How often a request is made that fails while the homeserver is up, and one that it
+/// takes too long over.
+const ATTEMPTS: u32 = 6;
+const SLOW_ATTEMPTS: u32 = 2;
+/// The wait before the second of them, which doubles from one to the next, and the longest.
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 #[error("{method} {path}: {status} {errcode}: {error}")]
@@ -25,11 +37,17 @@ impl MatrixError {
     }
 }
 
+/// Whether the homeserver said no with `errcode`.
+pub fn refused_with(e: &anyhow::Error, errcode: &str) -> bool {
+    e.downcast_ref::<MatrixError>().is_some_and(|e| e.is(errcode))
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: String,
     as_token: String,
+    retry_min: Duration,
 }
 
 pub fn enc(s: &str) -> String {
@@ -58,7 +76,7 @@ impl Client {
             .user_agent(concat!("armada-matrix-bridge/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");
-        Client { http, base: base.to_owned(), as_token: as_token.to_owned() }
+        Client { http, base: base.to_owned(), as_token: as_token.to_owned(), retry_min: RETRY_MIN }
     }
 
     fn builder(&self, method: Method, path: &str, who: As) -> reqwest::RequestBuilder {
@@ -77,44 +95,74 @@ impl Client {
         req
     }
 
-    /// Send a request, retrying on rate limits and transient failures.
     pub async fn call(&self, method: Method, path: &str, who: As<'_>, body: Option<&Value>) -> Result<Value> {
+        let request = || {
+            let request = self.builder(method.clone(), path, who);
+            match body {
+                Some(body) => request.json(body),
+                None => request,
+            }
+        };
+        self.answer(&method, path, request).await
+    }
+
+    /// The homeserver's answer to a request, which is made again after a rate limit or a
+    /// passing failure. While the homeserver is down this waits for it, however long that
+    /// is: whoever asks would lose what it was about, and everything after it.
+    async fn answer(&self, method: &Method, path: &str, request: impl Fn() -> RequestBuilder) -> Result<Value> {
         let mut attempt = 0u32;
+        let mut was_down = false;
         loop {
             attempt += 1;
-            let mut req = self.builder(method.clone(), path, who);
-            if let Some(body) = body {
-                req = req.json(body);
-            }
-            let res = match req.send().await {
-                Ok(r) => r,
-                Err(e) if attempt < 5 => {
-                    tracing::warn!(%path, error = %e, "matrix request failed; retrying");
-                    tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
+            let answer = async {
+                let res = request().send().await?;
+                let status = res.status();
+                Ok::<_, reqwest::Error>((status, res.bytes().await?))
             };
-            let status = res.status();
-            let bytes = res.bytes().await?;
-            let value: Value = if bytes.is_empty() { json!({}) } else { serde_json::from_slice(&bytes).unwrap_or(json!({})) };
-            if status.is_success() {
-                return Ok(value);
+            let (error, enough, wait) = match answer.await {
+                Err(e) => {
+                    let enough = if e.is_timeout() { SLOW_ATTEMPTS } else { ATTEMPTS };
+                    (anyhow::Error::from(e), enough, None)
+                }
+                Ok((status, bytes)) => {
+                    let value: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+                    if status.is_success() {
+                        return Ok(value);
+                    }
+                    let error = MatrixError {
+                        method: method.clone(),
+                        path: path.to_owned(),
+                        status,
+                        errcode: value["errcode"].as_str().unwrap_or("M_UNKNOWN").to_owned(),
+                        error: value["error"].as_str().unwrap_or("").to_owned(),
+                    };
+                    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+                        return Err(error.into());
+                    }
+                    (error.into(), ATTEMPTS, value["retry_after_ms"].as_u64().map(Duration::from_millis))
+                }
+            };
+            let pause = wait.unwrap_or(self.retry_min * 2u32.pow((attempt - 1).min(10))).min(RETRY_MAX);
+            if attempt >= enough {
+                let is_up = self.is_up().await;
+                if is_up && !was_down {
+                    return Err(error);
+                }
+                // Now that it is back, the request may be made as often again.
+                if is_up {
+                    attempt = 0;
+                }
+                was_down = !is_up;
             }
-            if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && attempt < 6 {
-                let wait = value.get("retry_after_ms").and_then(Value::as_u64).unwrap_or(1000 * 2u64.pow(attempt));
-                tokio::time::sleep(Duration::from_millis(wait.min(30_000))).await;
-                continue;
-            }
-            return Err(MatrixError {
-                method,
-                path: path.to_owned(),
-                status,
-                errcode: value.get("errcode").and_then(Value::as_str).unwrap_or("M_UNKNOWN").to_owned(),
-                error: value.get("error").and_then(Value::as_str).unwrap_or("").to_owned(),
-            }
-            .into());
+            tracing::warn!(%path, attempt, error = %format!("{error:#}"), "a request to the homeserver failed; trying again");
+            tokio::time::sleep(pause).await;
         }
+    }
+
+    /// Whether the homeserver answers at all.
+    async fn is_up(&self) -> bool {
+        let versions = self.http.get(format!("{}/_matrix/client/versions", self.base)).timeout(Duration::from_secs(10));
+        versions.send().await.is_ok_and(|res| !res.status().is_server_error())
     }
 
     pub async fn get(&self, path: &str, who: As<'_>) -> Result<Value> {
@@ -136,7 +184,7 @@ impl Client {
         let body = json!({ "type": "m.login.application_service", "username": localpart, "inhibit_login": true });
         match self.post("/_matrix/client/v3/register", As::BOT, &body).await {
             Ok(_) => Ok(()),
-            Err(e) if e.downcast_ref::<MatrixError>().is_some_and(|m| m.is("M_USER_IN_USE")) => Ok(()),
+            Err(e) if refused_with(&e, "M_USER_IN_USE") => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -186,31 +234,27 @@ impl Client {
         Ok(())
     }
 
-
-
-    pub async fn send(&self, who: As<'_>, room: &str, event_type: &str, content: &Value) -> Result<String> {
-        let txn = hex::encode(rand::random::<[u8; 16]>());
-        let path = format!("/_matrix/client/v3/rooms/{}/send/{}/{}", enc(room), enc(event_type), txn);
+    /// Send an event, dated `ts_ms` if given (appservice timestamp massaging), so that
+    /// bridged history keeps Armada's times. One with a `name` is sent once, however often
+    /// this is called with it.
+    pub async fn send(&self, who: As<'_>, room: &str, event_type: &str, content: &Value, ts_ms: Option<u64>, name: Option<&str>) -> Result<String> {
+        let txn = name.map_or_else(|| hex::encode(rand::random::<[u8; 16]>()), str::to_owned);
+        let mut path = format!("/_matrix/client/v3/rooms/{}/send/{}/{}", enc(room), enc(event_type), enc(&txn));
+        if let Some(ts) = ts_ms {
+            path.push_str(&format!("?ts={}", ts.min(crate::bridge::now_ms())));
+        }
         let res = self.put(&path, who, content).await?;
         res.get("event_id").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| anyhow!("send returned no event_id"))
     }
 
-    /// Send with an explicit origin timestamp (appservice timestamp massaging), so
-    /// bridged history keeps Armada's order and times.
-    pub async fn send_ts(&self, who: As<'_>, room: &str, event_type: &str, content: &Value, ts_ms: u64) -> Result<String> {
-        let txn = hex::encode(rand::random::<[u8; 16]>());
-        let ts = ts_ms.min(super::super::bridge::now_ms());
-        let path = format!("/_matrix/client/v3/rooms/{}/send/{}/{}?ts={ts}", enc(room), enc(event_type), txn);
-        let res = self.put(&path, who, content).await?;
-        res.get("event_id").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| anyhow!("send returned no event_id"))
-    }
-
-    pub async fn redact(&self, who: As<'_>, room: &str, event_id: &str, reason: Option<&str>) -> Result<()> {
+    /// Redact an event; one the homeserver doesn't have needs none.
+    pub async fn redact(&self, who: As<'_>, room: &str, event_id: &str, reason: &str) -> Result<()> {
         let txn = hex::encode(rand::random::<[u8; 16]>());
         let path = format!("/_matrix/client/v3/rooms/{}/redact/{}/{}", enc(room), enc(event_id), txn);
-        let body = reason.map(|r| json!({ "reason": r })).unwrap_or_else(|| json!({}));
-        self.put(&path, who, &body).await?;
-        Ok(())
+        match self.put(&path, who, &json!({ "reason": reason })).await {
+            Err(e) if !refused_with(&e, "M_NOT_FOUND") => Err(e),
+            _ => Ok(()),
+        }
     }
 
     pub async fn set_state(&self, who: As<'_>, room: &str, event_type: &str, state_key: &str, content: &Value) -> Result<String> {
@@ -224,11 +268,10 @@ impl Client {
         let path = format!("/_matrix/client/v3/rooms/{}/state/{}/{}", enc(room), enc(event_type), enc(state_key));
         match self.get(&path, who).await {
             Ok(v) => Ok(Some(v)),
-            Err(e) if e.downcast_ref::<MatrixError>().is_some_and(|m| m.is("M_NOT_FOUND")) => Ok(None),
+            Err(e) if refused_with(&e, "M_NOT_FOUND") => Ok(None),
             Err(e) => Err(e),
         }
     }
-
 
     pub async fn typing(&self, user: &str, room: &str, typing: bool) -> Result<()> {
         let body = if typing { json!({ "typing": true, "timeout": 8000 }) } else { json!({ "typing": false }) };
@@ -239,62 +282,90 @@ impl Client {
     // ── Media ───────────────────────────────────────────────────────────────
 
     pub async fn upload(&self, who: As<'_>, bytes: Vec<u8>, content_type: &str, filename: Option<&str>) -> Result<String> {
-        let mut req = self.builder(Method::POST, "/_matrix/media/v3/upload", who).header("Content-Type", content_type).body(bytes);
-        if let Some(name) = filename {
-            req = req.query(&[("filename", name)]);
-        }
-        let res = req.send().await?;
-        let status = res.status();
-        let value: Value = res.json().await.unwrap_or(json!({}));
-        if !status.is_success() {
-            return Err(anyhow!("media upload failed: {status} {value}"));
-        }
-        value.get("content_uri").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| anyhow!("upload returned no content_uri"))
+        let path = "/_matrix/media/v3/upload";
+        let bytes = Bytes::from(bytes);
+        let name: Vec<(&str, &str)> = filename.map(|name| ("filename", name)).into_iter().collect();
+        let request = || self.builder(Method::POST, path, who).query(&name).header("Content-Type", content_type).body(bytes.clone());
+        let res = self.answer(&Method::POST, path, request).await?;
+        res.get("content_uri").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| anyhow!("upload returned no content_uri"))
     }
 
-    /// Download an `mxc://` URI through authenticated media, capped at `max_bytes`.
-    pub async fn download(&self, mxc: &str, max_bytes: u64) -> Result<(Vec<u8>, Option<String>)> {
-        self.media("download", mxc, &[], max_bytes).await
+    /// Download an `mxc://` URI through authenticated media, capped at `max_bytes`,
+    /// waiting `patience` for it: the homeserver may have to ask another for it.
+    pub async fn download(&self, mxc: &str, max_bytes: u64, patience: Duration) -> Result<Fetched> {
+        self.media("download", mxc, &[], max_bytes, patience).await
     }
 
     /// The homeserver's thumbnail of an `mxc://` image, scaled to fit `size`
     /// pixels square, through authenticated media, capped at `max_bytes`.
-    pub async fn thumbnail(&self, mxc: &str, size: u32, max_bytes: u64) -> Result<(Vec<u8>, Option<String>)> {
+    pub async fn thumbnail(&self, mxc: &str, size: u32, max_bytes: u64, patience: Duration) -> Result<Fetched> {
         let size = size.to_string();
-        self.media("thumbnail", mxc, &[("width", &size), ("height", &size), ("method", "scale")], max_bytes).await
+        self.media("thumbnail", mxc, &[("width", &size), ("height", &size), ("method", "scale")], max_bytes, patience).await
     }
 
-    async fn media(&self, endpoint: &str, mxc: &str, query: &[(&str, &str)], max_bytes: u64) -> Result<(Vec<u8>, Option<String>)> {
+    async fn media(&self, endpoint: &str, mxc: &str, query: &[(&str, &str)], max_bytes: u64, patience: Duration) -> Result<Fetched> {
         let rest = mxc.strip_prefix("mxc://").ok_or_else(|| anyhow!("not an mxc URI: {mxc}"))?;
         let (server, media) = rest.split_once('/').ok_or_else(|| anyhow!("malformed mxc URI"))?;
         let path = format!("/_matrix/client/v1/media/{endpoint}/{}/{}", enc(server), enc(media));
-        let res = self.builder(Method::GET, &path, As::BOT).query(query).send().await?;
-        if !res.status().is_success() {
-            return Err(anyhow!("media {endpoint} failed: {}", res.status()));
+        let started = Instant::now();
+        loop {
+            let left = patience.saturating_sub(started.elapsed());
+            // Its own limit is for a whole request, which for a large file may be more.
+            let request = self.builder(Method::GET, &path, As::BOT).query(query).timeout(patience + Duration::from_secs(600));
+            let fetched = read_whole(async { Ok(request.send().await?) }, max_bytes, left).await;
+            // A homeserver that restarts is waited for, but for no longer than that.
+            if fetched.is_ok() || started.elapsed() + self.retry_min >= patience || self.is_up().await {
+                return fetched.with_context(|| format!("media {endpoint} of {mxc}"));
+            }
+            tokio::time::sleep(self.retry_min).await;
         }
-        if res.content_length().is_some_and(|l| l > max_bytes) {
-            return Err(anyhow!("media exceeds {max_bytes} bytes"));
-        }
-        let content_type = res.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let bytes = read_capped(res, max_bytes).await?;
-        Ok((bytes, content_type))
     }
 
     pub async fn ping(&self, appservice_id: &str) -> Result<()> {
         self.post(&format!("/_matrix/client/v1/appservice/{}/ping", enc(appservice_id)), As::BOT, &json!({})).await?;
         Ok(())
     }
-
 }
 
-/// Read a response body, refusing more than `max` bytes even if Content-Length lied.
-pub async fn read_capped(mut res: reqwest::Response, max: u64) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while let Some(chunk) = res.chunk().await? {
-        if out.len() as u64 + chunk.len() as u64 > max {
-            return Err(anyhow!("body exceeds {max} bytes"));
-        }
-        out.extend_from_slice(&chunk);
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::net::test_server::{Reply, Request, Server, serve};
+
+    async fn homeserver(answer: impl Fn(&Request) -> u16 + Send + Sync + 'static) -> (Server, Client) {
+        let server = serve(move |req| Reply::Full { status: answer(req), headers: vec![], body: br#"{"event_id":"$e","errcode":"M_X"}"#.to_vec() }).await;
+        let client = Client { retry_min: Duration::from_millis(1), ..Client::new(&server.url, "token") };
+        (server, client)
     }
-    Ok(out)
+
+    fn made(server: &Server) -> usize {
+        server.hits.lock().unwrap().iter().filter(|req| !req.path.ends_with("/versions")).count()
+    }
+
+    #[tokio::test]
+    async fn what_is_sent_while_the_homeserver_is_down_arrives_once_it_is_back() {
+        let asked = AtomicUsize::new(0);
+        let (server, client) = homeserver(move |_| if asked.fetch_add(1, Ordering::Relaxed) < 30 { 502 } else { 200 }).await;
+        assert_eq!(client.send(As::BOT, "!r", "m.room.message", &json!({}), Some(5), None).await.unwrap(), "$e");
+        let hits = server.hits.lock().unwrap();
+        let sent: Vec<&str> = hits.iter().map(|req| req.path.as_str()).filter(|path| !path.ends_with("/versions")).collect();
+        assert!(sent.len() > ATTEMPTS as usize, "{}", sent.len());
+        assert!(sent.iter().all(|path| *path == sent[0] && path.ends_with("?ts=5")), "one transaction, so that it arrives once: {sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_the_homeserver_cannot_take_is_given_up_on() {
+        let (server, client) = homeserver(|req| if req.path.ends_with("/versions") { 200 } else { 500 }).await;
+        assert!(client.join("@a:b", "!r").await.is_err());
+        assert_eq!(made(&server), ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_final() {
+        let (server, client) = homeserver(|_| 403).await;
+        assert!(refused_with(&client.join("@a:b", "!r").await.unwrap_err(), "M_X"));
+        assert_eq!(server.hit_count(), 1);
+    }
 }

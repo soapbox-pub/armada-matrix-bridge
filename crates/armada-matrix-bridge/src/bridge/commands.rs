@@ -429,9 +429,10 @@ pub async fn armada(c: &mut Community, opened: &Opened, channel_id: &str) -> Res
                 c.status = Status::Active;
                 c.approved_by = Some(author.clone());
                 c.b.db.set_status(&c.id, "active", Some(&author)).await?;
-                Box::pin(super::portals::reconcile(c)).await?;
+                let ready = is_reconciled(c).await;
                 if let Some(room) = &c.management_room {
-                    c.b.notice(room, &format!("**{}** was approved on Armada. Its Matrix space is ready.", c.name())).await;
+                    let and = if ready { "Its Matrix space is ready." } else { "Its Matrix rooms couldn't all be made yet; I'll keep trying." };
+                    c.b.notice(room, &format!("**{}** was approved on Armada. {and}", c.name())).await;
                 }
                 format!(
                     "Approved. Public channels are now bridged to Matrix on {}. Run `/bridge include` in a private channel to bridge it too, `/bridge exclude` in any channel to stop, or `/bridge revoke` to remove the bridge.",
@@ -453,15 +454,31 @@ pub async fn armada(c: &mut Community, opened: &Opened, channel_id: &str) -> Res
             let enabled = action == "include";
             c.b.db.set_channel_setting(&c.id, channel_id, enabled, &author).await?;
             c.settings.insert(channel_id.to_owned(), enabled);
-            if c.status == Status::Active {
-                Box::pin(super::portals::reconcile(c)).await?;
+            let is_active = c.status == Status::Active;
+            if is_active {
+                is_reconciled(c).await;
             }
-            if enabled { "This channel is bridged to Matrix.".into() } else { "This channel is no longer bridged to Matrix.".into() }
+            if !enabled {
+                "This channel is no longer bridged to Matrix.".into()
+            } else if is_active && !c.portals.get(channel_id).is_some_and(|p| p.enabled) {
+                "This channel's Matrix room couldn't be made yet. The bridge keeps trying.".into()
+            } else {
+                "This channel is bridged to Matrix.".into()
+            }
         }
         _ if c.linked => "Usage: `/bridge link <code>`, `/bridge unlink`, `/bridge status`, `/bridge role [<name> | off]`, `/bridge revoke`.".into(),
         _ => "Usage: `/bridge approve <code>`, `/bridge status`, `/bridge include`, `/bridge exclude`, `/bridge role [<name> | off]`, `/bridge revoke`.".into(),
     };
     c.post_as_bot(channel_id, &reply, Some(&opened.rumor)).await
+}
+
+/// Bring the rooms in line; whether that all worked. What didn't is tried again before long.
+async fn is_reconciled(c: &mut Community) -> bool {
+    let done = Box::pin(super::portals::reconcile(c)).await;
+    if let Err(e) = &done {
+        tracing::warn!(community = %c.id, error = %format!("{e:#}"), "reconcile failed");
+    }
+    done.is_ok()
 }
 
 /// `/bridge role [<name> | off | auto]`: the Role every Matrix user is given.

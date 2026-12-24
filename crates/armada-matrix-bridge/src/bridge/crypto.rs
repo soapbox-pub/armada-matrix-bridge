@@ -9,8 +9,6 @@ use ctr::cipher::{KeyIvInit, StreamCipher};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::Bridge;
-
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 
 fn b64(s: &str) -> Result<Vec<u8>> {
@@ -18,12 +16,10 @@ fn b64(s: &str) -> Result<Vec<u8>> {
     STANDARD_NO_PAD.decode(s).or_else(|_| URL_SAFE_NO_PAD.decode(s)).map_err(|_| anyhow!("bad base64"))
 }
 
-/// Download and decrypt an `EncryptedFile`.
-pub async fn download_encrypted(b: &Bridge, file: &Value) -> Result<Vec<u8>> {
-    let mxc = file["url"].as_str().ok_or_else(|| anyhow!("encrypted file without url"))?;
+/// What an `EncryptedFile` is, given the data at its `url`.
+pub fn decrypt_attachment(mut data: Vec<u8>, file: &Value) -> Result<Vec<u8>> {
     let key: [u8; 32] = b64(file["key"]["k"].as_str().unwrap_or_default())?.try_into().map_err(|_| anyhow!("bad key length"))?;
     let iv: [u8; 16] = b64(file["iv"].as_str().unwrap_or_default())?.try_into().map_err(|_| anyhow!("bad iv length"))?;
-    let (mut data, _) = b.mx.download(mxc, b.config.bridge.max_media_bytes).await?;
     if let Some(want) = file["hashes"]["sha256"].as_str()
         && b64(want)? != Sha256::digest(&data).as_slice()
     {
@@ -49,4 +45,17 @@ pub fn encrypt_attachment(plain: &[u8]) -> (Vec<u8>, Value) {
         "hashes": { "sha256": STANDARD_NO_PAD.encode(Sha256::digest(&data)) },
     });
     (data, file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_opens_only_as_it_was_sealed() {
+        let (mut data, file) = encrypt_attachment(b"a file");
+        assert_eq!(decrypt_attachment(data.clone(), &file).unwrap(), b"a file");
+        data[0] ^= 1;
+        assert!(decrypt_attachment(data, &file).is_err());
+    }
 }

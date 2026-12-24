@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use nostr::nips::nip19::ToBech32;
 use nostr::prelude::{Filter, Kind, PublicKey};
 use serde_json::Value;
@@ -13,6 +13,7 @@ use super::Bridge;
 use super::community::Community;
 use crate::db::GhostRow;
 use crate::matrix::As;
+use crate::net::{DEFAULT_TIMEOUT, Patience};
 
 const PROFILE_TTL_SECS: i64 = 6 * 60 * 60;
 
@@ -27,11 +28,20 @@ pub async fn fetch_profile(b: &Bridge, pk: &PublicKey, extra_relays: &[String]) 
     relays.extend(extra_relays.iter().cloned());
     relays.dedup();
     // Settled: a profile is cosmetic, and a slow relay mustn't hold up a message.
-    let events = b.pool.query_settled(&relays, vec![Filter::new().kind(Kind::Metadata).author(*pk).limit(1)], Duration::from_secs(4), Duration::from_secs(1)).await;
+    let events = b.pool.query_settled(&relays, vec![Filter::new().kind(Kind::Metadata).author(*pk).limit(1)], Duration::from_secs(4), Duration::from_secs(1)).await.events;
     let newest = events.into_iter().filter(|e| e.verify().is_ok()).max_by_key(|e| e.created_at)?;
     let v: Value = serde_json::from_str(&newest.content).ok()?;
     let pick = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    Some(Profile { name: pick("display_name").or_else(|| pick("name")), picture: pick("picture") })
+    let name = |k: &str| pick(k).map(|name| shown_name(&name)).filter(|name| !name.is_empty());
+    // The database holds no NUL, nor has an address one.
+    let picture = pick("picture").filter(|url| !url.contains(char::is_control));
+    Some(Profile { name: name("display_name").or_else(|| name("name")), picture })
+}
+
+/// A name as a homeserver takes one: it refuses more than 256 characters, and NUL.
+fn shown_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
+    name.trim().to_owned()
 }
 
 fn fallback_name(pk: &PublicKey) -> String {
@@ -40,7 +50,7 @@ fn fallback_name(pk: &PublicKey) -> String {
 }
 
 /// Register the ghost if needed and keep its profile fresh. Returns its MXID.
-pub async fn ensure(b: &Bridge, pk: &PublicKey, relays: &[String]) -> Result<String> {
+async fn ensure(b: &Bridge, patience: &mut Patience, pk: &PublicKey, relays: &[String]) -> Result<String> {
     let hex = pk.to_hex();
     let mxid = b.ghost_mxid(pk);
     let mut row = b.db.ghost(&hex).await?.unwrap_or(GhostRow {
@@ -61,19 +71,27 @@ pub async fn ensure(b: &Bridge, pk: &PublicKey, relays: &[String]) -> Result<Str
     if now - row.profile_at > PROFILE_TTL_SECS {
         let profile = fetch_profile(b, pk, relays).await;
         let name = format!("{}{}", profile.as_ref().and_then(|p| p.name.clone()).unwrap_or_else(|| fallback_name(pk)), b.config.bridge.ghost_name_suffix);
-        if row.displayname.as_deref() != Some(name.as_str()) {
-            b.mx.set_displayname(&mxid, &name).await?;
-            row.displayname = Some(name);
+        // Relays that are slow with a profile are no reason to take a name away.
+        let is_known = profile.is_none() && row.displayname.is_some();
+        // Cosmetic, like all of this: what they said goes all the same.
+        if !is_known && row.displayname.as_deref() != Some(name.as_str()) {
+            match b.mx.set_displayname(&mxid, &name).await {
+                Ok(()) => row.displayname = Some(name),
+                Err(e) => tracing::warn!(%mxid, error = %format!("{e:#}"), "could not set a ghost's name"),
+            }
         }
-        let picture = profile.and_then(|p| p.picture);
-        if picture.is_some() && picture != row.avatar_url {
-            match super::media::rehost_url(b, picture.as_deref().unwrap()).await {
+        if let Some(picture) = profile.and_then(|p| p.picture).filter(|picture| row.avatar_url.as_ref() != Some(picture)) {
+            let shown = async {
+                let mxc = super::media::rehost_url(b, &picture, DEFAULT_TIMEOUT).await?;
+                b.mx.set_avatar(&mxid, &mxc).await?;
+                anyhow::Ok(mxc)
+            };
+            match patience.wait(DEFAULT_TIMEOUT, shown).await.unwrap_or_else(|| Err(anyhow!("timed out"))) {
                 Ok(mxc) => {
-                    b.mx.set_avatar(&mxid, &mxc).await?;
                     row.avatar_mxc = Some(mxc);
-                    row.avatar_url = picture;
+                    row.avatar_url = Some(picture);
                 }
-                Err(e) => tracing::debug!(%mxid, error = %e, "could not rehost avatar"),
+                Err(e) => tracing::debug!(%mxid, error = %format!("{e:#}"), "could not set a ghost's avatar"),
             }
         }
         row.profile_at = now;
@@ -97,8 +115,9 @@ pub async fn ensure_in_room(b: &Bridge, mxid: &str, room: &str) -> Result<()> {
 }
 
 /// Ensure the ghost exists and is in `room`; returns its MXID.
-pub async fn ready(c: &Community, pk: &PublicKey, room: &str) -> Result<String> {
-    let mxid = ensure(&c.b, pk, &c.relays()).await?;
+pub async fn ready(c: &mut Community, pk: &PublicKey, room: &str) -> Result<String> {
+    let relays = c.relays();
+    let mxid = ensure(&c.b, &mut c.patience, pk, &relays).await?;
     let joined = c.b.db.is_room_member(room, &mxid).await?;
     ensure_in_room(&c.b, &mxid, room).await?;
     let hex = pk.to_hex();
@@ -133,10 +152,17 @@ pub async fn show_nickname(c: &Community, pk: &PublicKey, room: &str) {
 }
 
 /// Kick a ghost out of every portal (a kick or ban on Armada).
-pub async fn remove_from_portals(c: &Community, pk: &PublicKey, reason: &str) {
+pub async fn remove_from_portals(c: &Community, pk: &PublicKey, reason: &str) -> bool {
     let mxid = c.b.ghost_mxid(pk);
+    let hex = pk.to_hex();
+    let mut all = true;
     for p in c.portals.values() {
         if c.b.db.is_room_member(&p.room_id, &mxid).await.unwrap_or(false) {
+            // Where the bot may not redact, only the ghost can take back what it said.
+            if c.b.db.is_owed(&p.room_id, &hex).await.unwrap_or(false) {
+                all = false;
+                continue;
+            }
             // A linked room may not let the bot kick; the ghost can always leave.
             if c.b.mx.kick(As::BOT, &p.room_id, &mxid, reason).await.is_err() {
                 let _ = c.b.mx.leave(&mxid, &p.room_id).await;
@@ -144,4 +170,5 @@ pub async fn remove_from_portals(c: &Community, pk: &PublicKey, reason: &str) {
             let _ = c.b.db.set_room_member(&p.room_id, &mxid, false).await;
         }
     }
+    all
 }

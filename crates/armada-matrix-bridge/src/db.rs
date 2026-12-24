@@ -1,6 +1,8 @@
 //! Postgres access. Queries are plain runtime-checked SQL; the schema is in
 //! `migrations/`.
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use tokio_postgres::types::ToSql;
@@ -8,7 +10,6 @@ use tokio_postgres::{NoTls, Row};
 
 use crate::keys::KeyRing;
 use concord::community::Membership;
-
 
 /// Schema migrations, applied in order and recorded in `schema_migrations`.
 const MIGRATIONS: &[(i32, &str)] = &[
@@ -20,6 +21,8 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (6, include_str!("../migrations/0006_own_wraps.sql")),
     (7, include_str!("../migrations/0007_held_invites.sql")),
     (8, include_str!("../migrations/0008_deleted_rumors.sql")),
+    (9, include_str!("../migrations/0009_emoji_copies.sql")),
+    (10, include_str!("../migrations/0010_due.sql")),
 ];
 
 #[derive(Clone)]
@@ -78,8 +81,14 @@ pub struct MessageRow {
     pub origin: String,
     pub thread_root: Option<String>,
     pub expires_at: Option<i64>,
-    /// When the rumor was made: the message, or on an edit's row the edit.
+    /// Why it is to go, if it is.
+    pub why: Option<String>,
+    /// On the first row of a post: when it was made, and the newest edit applied to it.
     pub rumor_ms: Option<i64>,
+    pub edited_ms: Option<i64>,
+    /// What the event shows of a post from Armada: "" for nothing of its own, `None` from
+    /// before this was recorded.
+    pub shows: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -93,6 +102,26 @@ pub struct ReactionRow {
     pub author: String,
     pub key: String,
     pub origin: String,
+}
+
+/// Whose a rumor that is on Matrix is, and where on Armada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mirrored {
+    pub author: String,
+    pub kind: u16,
+    pub channel_id: String,
+}
+
+/// A Matrix event that is to go: its message ran out on Armada, or was taken back there.
+#[derive(Clone, Debug)]
+pub struct Due {
+    pub room_id: String,
+    pub event_id: String,
+    pub author: String,
+    /// Sent by its author's ghost, rather than on Matrix.
+    pub by_ghost: bool,
+    /// Why it was taken back, unless it ran out.
+    pub why: Option<String>,
 }
 
 /// A chat wrap this bridge published (`own_wraps`).
@@ -358,11 +387,12 @@ impl Db {
         origin: &str,
         thread_root: Option<&str>,
         expires_at: Option<u64>,
+        shows: Option<&str>,
     ) -> Result<()> {
         self.exec(
-            "INSERT INTO messages (room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING",
-            &[&room, &event_id, &cid, &channel, &rumor_id, &part, &(kind as i32), &author, &origin, &thread_root, &expires_at.map(|e| e as i64)],
+            "INSERT INTO messages (room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at, shows)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING",
+            &[&room, &event_id, &cid, &channel, &rumor_id, &part, &(kind as i32), &author, &origin, &thread_root, &expires_at.map(|e| e as i64), &shows],
         )
         .await?;
         Ok(())
@@ -373,35 +403,53 @@ impl Db {
         Ok(rows.iter().map(MessageRow::from).collect())
     }
 
-    /// The tags of an Armada post mirrored to Matrix, as its edits have left them.
+    /// The tags of an Armada post mirrored to Matrix, as its edits have left them. They
+    /// are kept with the first of its events.
     pub async fn rumor_tags(&self, cid: &str, rumor_id: &str) -> Result<Vec<Vec<String>>> {
-        let row = self.one("SELECT tags FROM messages WHERE community_id = $1 AND rumor_id = $2 AND tags IS NOT NULL ORDER BY part LIMIT 1", &[&cid, &rumor_id]).await?;
+        let row = self.one("SELECT tags FROM messages WHERE community_id = $1 AND rumor_id = $2 AND part = 0 AND tags IS NOT NULL LIMIT 1", &[&cid, &rumor_id]).await?;
         Ok(row.and_then(|r| serde_json::from_value(r.get(0)).ok()).unwrap_or_default())
     }
 
-    /// Record the event an edit of `post`, made at `ms`, became, and the tags the
-    /// post has with it. It is one more of the post's events, so that what takes
-    /// those back takes it too.
-    pub async fn insert_edit(&self, post: &MessageRow, event_id: &str, ms: u64, tags: &[Vec<String>]) -> Result<()> {
+    /// Record an event that an edit of `post` is or became: one more of the post's, so that
+    /// what takes those back takes it too. It has `shows` in the place of the event `instead`,
+    /// or shows it itself.
+    pub async fn insert_edit(&self, post: &MessageRow, event_id: &str, instead: Option<&str>, shows: &str) -> Result<()> {
         self.exec(
-            "WITH kept AS (UPDATE messages SET tags = $6 WHERE community_id = $1 AND rumor_id = $2)
-             INSERT INTO messages (room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at, rumor_ms, tags)
-             SELECT room_id, $4, community_id, channel_id, rumor_id,
-                    (SELECT max(part) + 1 FROM messages WHERE community_id = $1 AND rumor_id = $2),
-                    $5, author, origin, thread_root, expires_at, $7, $6
-               FROM messages WHERE room_id = $8 AND event_id = $3",
+            // By what is known of the post, whose rows are gone if it ran out meanwhile.
+            "WITH edited AS (UPDATE messages SET shows = $3 WHERE room_id = $1 AND event_id = $4)
+             INSERT INTO messages (room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at, shows)
+             SELECT $1, $2, $5, $6, $7, coalesce(max(part) + 1, 0), $8::int, $9, $10, $11, $12::bigint, CASE WHEN $4::text IS NULL THEN $3 ELSE '' END
+               FROM messages WHERE community_id = $5 AND rumor_id = $7
+             ON CONFLICT DO NOTHING",
             &[
-                &post.community_id,
-                &post.rumor_id,
-                &post.event_id,
-                &event_id,
-                &i32::from(concord::kinds::EDIT),
-                &serde_json::to_value(tags)?,
-                &(ms as i64),
                 &post.room_id,
+                &event_id,
+                &shows,
+                &instead,
+                &post.community_id,
+                &post.channel_id,
+                &post.rumor_id,
+                &i32::from(concord::kinds::EDIT),
+                &post.author,
+                &post.origin,
+                &post.thread_root,
+                &post.expires_at,
             ],
         )
         .await?;
+        Ok(())
+    }
+
+    /// Record that `post` has an edit made at `ms` applied, and the tags it has with it.
+    pub async fn note_edited(&self, post: &MessageRow, ms: u64, tags: &[Vec<String>]) -> Result<()> {
+        let tags = serde_json::to_value(tags)?;
+        self.exec("UPDATE messages SET edited_ms = $3, tags = $4 WHERE room_id = $1 AND event_id = $2", &[&post.room_id, &post.event_id, &(ms as i64), &tags]).await?;
+        Ok(())
+    }
+
+    /// Record what an event from before shows.
+    pub async fn set_shows(&self, row: &MessageRow, shows: &str) -> Result<()> {
+        self.exec("UPDATE messages SET shows = $3 WHERE room_id = $1 AND event_id = $2", &[&row.room_id, &row.event_id, &shows]).await?;
         Ok(())
     }
 
@@ -409,23 +457,30 @@ impl Db {
         Ok(self.one(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE room_id = $1 AND event_id = $2"), &[&room, &event_id]).await?.as_ref().map(MessageRow::from))
     }
 
-    /// Whether a post is mirrored, or anything was until a deletion took it back.
+    /// Whether a post is mirrored, or anything was until a deletion took it back. One that
+    /// a stop cut short isn't: it is yet to be judged by anything (`note_judged`).
     pub async fn has_rumor(&self, cid: &str, rumor_id: &str) -> Result<bool> {
-        let sql = "SELECT 1 FROM messages WHERE community_id = $1 AND rumor_id = $2
+        let sql = "SELECT 1 FROM messages WHERE community_id = $1 AND rumor_id = $2 AND part = 0 AND (rumor_ms IS NOT NULL OR shows IS NULL)
                    UNION ALL SELECT 1 FROM deleted_rumors WHERE community_id = $1 AND rumor_id = $2 LIMIT 1";
         Ok(self.one(sql, &[&cid, &rumor_id]).await?.is_some())
     }
 
-    /// Drop the post or reaction a deletion took back, and remember it was: its
-    /// wrap may be read again, and is not to be mirrored again.
+    /// What is known of a rumor that is on Matrix. A reaction is in the Channel of the
+    /// post it is to.
+    pub async fn mirrored(&self, cid: &str, rumor_id: &str) -> Result<Option<Mirrored>> {
+        let sql = "(SELECT author, kind, channel_id FROM messages WHERE community_id = $1 AND rumor_id = $2 ORDER BY part LIMIT 1)
+                   UNION ALL
+                   (SELECT r.author, 7, m.channel_id FROM reactions r JOIN messages m ON m.community_id = r.community_id AND m.rumor_id = r.target_rumor_id
+                     WHERE r.community_id = $1 AND r.rumor_id = $2 LIMIT 1)
+                   LIMIT 1";
+        let row = self.one(sql, &[&cid, &rumor_id]).await?;
+        Ok(row.map(|r| Mirrored { author: r.get(0), kind: r.get::<_, i32>(1) as u16, channel_id: r.get(2) }))
+    }
+
+    /// Remember that a rumor is done with, as one is that a deletion took back: its wrap
+    /// may be read again, and is not to be mirrored again.
     pub async fn note_deleted(&self, cid: &str, rumor_id: &str) -> Result<()> {
-        self.exec(
-            "WITH m AS (DELETE FROM messages WHERE community_id = $1 AND rumor_id = $2),
-                  r AS (DELETE FROM reactions WHERE community_id = $1 AND rumor_id = $2)
-             INSERT INTO deleted_rumors (community_id, rumor_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-            &[&cid, &rumor_id],
-        )
-        .await?;
+        self.exec("INSERT INTO deleted_rumors (community_id, rumor_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", &[&cid, &rumor_id]).await?;
         Ok(())
     }
 
@@ -434,24 +489,84 @@ impl Db {
         Ok(())
     }
 
+    // ── What goes from Matrix ───────────────────────────────────────────────
+
+    /// Have what a rumor is on Matrix go, for the reason `why` gives.
+    pub async fn let_go(&self, cid: &str, rumor_id: &str, why: &str) -> Result<()> {
+        for table in ["messages", "reactions"] {
+            self.exec(&format!("UPDATE {table} SET expires_at = 0, why = $3 WHERE community_id = $1 AND rumor_id = $2"), &[&cid, &rumor_id, &why]).await?;
+        }
+        Ok(())
+    }
+
+    /// Have one event of a post go, which it goes on without.
+    pub async fn let_go_event(&self, row: &MessageRow, why: &str) -> Result<()> {
+        self.exec("UPDATE messages SET expires_at = 0, why = $3, shows = '' WHERE room_id = $1 AND event_id = $2", &[&row.room_id, &row.event_id, &why]).await?;
+        Ok(())
+    }
+
+    /// Have all that these Armada members' rumors became on Matrix go.
+    pub async fn let_go_of(&self, cid: &str, authors: &[String], why: &str) -> Result<()> {
+        for table in ["messages", "reactions"] {
+            let sql = format!("UPDATE {table} SET expires_at = 0, why = $3 WHERE community_id = $1 AND author = ANY($2) AND origin = 'armada'");
+            self.exec(&sql, &[&cid, &authors, &why]).await?;
+        }
+        Ok(())
+    }
+
+    /// What is to go by `now`, of one community or of every one, those no longer
+    /// bridged included.
+    pub async fn due(&self, cid: Option<&str>, now: u64, limit: i64) -> Result<Vec<Due>> {
+        let of = |table: &str| {
+            format!("SELECT room_id, event_id, author, origin = 'armada', why, expires_at FROM {table} WHERE expires_at <= $1 AND ($2::text IS NULL OR community_id = $2)")
+        };
+        let sql = format!("{} UNION ALL {} ORDER BY 6 LIMIT $3", of("messages"), of("reactions"));
+        let rows = self.all(&sql, &[&(now as i64), &cid, &limit]).await?;
+        Ok(rows.iter().map(|r| Due { room_id: r.get(0), event_id: r.get(1), author: r.get(2), by_ghost: r.get(3), why: r.get(4) }).collect())
+    }
+
+    /// Whether something that an Armada member's ghost sent to a room is yet to be taken
+    /// back there.
+    pub async fn is_owed(&self, room: &str, author: &str) -> Result<bool> {
+        let of = |table: &str| format!("SELECT 1 FROM {table} WHERE room_id = $1 AND author = $2 AND origin = 'armada' AND why IS NOT NULL");
+        let sql = format!("{} UNION ALL {} LIMIT 1", of("messages"), of("reactions"));
+        Ok(self.one(&sql, &[&room, &author]).await?.is_some())
+    }
+
+    /// Drop the record of an event that went.
+    pub async fn gone(&self, due: &Due) -> Result<()> {
+        for table in ["messages", "reactions"] {
+            self.exec(&format!("DELETE FROM {table} WHERE room_id = $1 AND event_id = $2"), &[&due.room_id, &due.event_id]).await?;
+        }
+        Ok(())
+    }
+
+    /// Leave an event that wouldn't go until `at`.
+    pub async fn put_off(&self, due: &Due, at: u64) -> Result<()> {
+        for table in ["messages", "reactions"] {
+            self.exec(&format!("UPDATE {table} SET expires_at = $3 WHERE room_id = $1 AND event_id = $2"), &[&due.room_id, &due.event_id, &(at as i64)]).await?;
+        }
+        Ok(())
+    }
+
     /// Record what an Armada rumor mirrored to Matrix is judged by.
     pub async fn note_judged(&self, cid: &str, rumor_id: &str, ms: u64, tags: &[Vec<String>]) -> Result<()> {
         let tags = serde_json::to_value(tags)?;
-        for table in ["messages", "reactions"] {
-            self.exec(&format!("UPDATE {table} SET rumor_ms = $3, tags = $4 WHERE community_id = $1 AND rumor_id = $2"), &[&cid, &rumor_id, &(ms as i64), &tags]).await?;
+        for post in ["messages SET rumor_ms = $3, tags = $4 WHERE part = 0 AND", "reactions SET rumor_ms = $3, tags = $4 WHERE"] {
+            self.exec(&format!("UPDATE {post} community_id = $1 AND rumor_id = $2"), &[&cid, &rumor_id, &(ms as i64), &tags]).await?;
         }
         Ok(())
     }
 
     /// The newest Armada rumors mirrored into `room`, by `author` if given,
-    /// with what they are judged by: `(rumor id, author, kind, ms, tags, is_reaction)`.
-    pub async fn judged_in_room(&self, cid: &str, room: &str, author: Option<&str>, limit: i64) -> Result<Vec<(String, String, u16, u64, Vec<Vec<String>>, bool)>> {
+    /// with what they are judged by: `(rumor id, author, kind, ms, tags)`.
+    pub async fn judged_in_room(&self, cid: &str, room: &str, author: Option<&str>, limit: i64) -> Result<Vec<(String, String, u16, u64, Vec<Vec<String>>)>> {
         let rows = self
             .all(
-                "SELECT rumor_id, author, kind, rumor_ms, tags, false FROM messages
+                "SELECT rumor_id, author, kind, rumor_ms, tags FROM messages
                    WHERE community_id = $1 AND room_id = $2 AND origin = 'armada' AND rumor_ms IS NOT NULL AND part = 0 AND ($3::text IS NULL OR author = $3)
                  UNION ALL
-                 SELECT rumor_id, author, 7, rumor_ms, tags, true FROM reactions
+                 SELECT rumor_id, author, 7, rumor_ms, tags FROM reactions
                    WHERE community_id = $1 AND room_id = $2 AND origin = 'armada' AND rumor_ms IS NOT NULL AND ($3::text IS NULL OR author = $3)
                  ORDER BY 4 DESC LIMIT $4",
                 &[&cid, &room, &author, &limit],
@@ -463,53 +578,30 @@ impl Db {
                 let kind: i32 = r.get(2);
                 let ms: i64 = r.get(3);
                 let tags: serde_json::Value = r.get(4);
-                (r.get(0), r.get(1), kind as u16, ms as u64, serde_json::from_value(tags).unwrap_or_default(), r.get(5))
+                (r.get(0), r.get(1), kind as u16, ms as u64, serde_json::from_value(tags).unwrap_or_default())
             })
             .collect())
-    }
-
-    /// Matrix events an Armada author's rumors became, from Armada, oldest first.
-    pub async fn armada_messages_by_author(&self, cid: &str, author: &str, limit: i64) -> Result<Vec<MessageRow>> {
-        let rows = self
-            .all(
-                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE community_id = $1 AND author = $2 AND origin = 'armada' ORDER BY created_at LIMIT $3"),
-                &[&cid, &author, &limit],
-            )
-            .await?;
-        Ok(rows.iter().map(MessageRow::from).collect())
-    }
-
-    /// Reactions an Armada author made, mirrored to Matrix.
-    pub async fn armada_reactions_by_author(&self, cid: &str, author: &str, limit: i64) -> Result<Vec<ReactionRow>> {
-        let rows = self
-            .all(&format!("SELECT {REACTION_COLS} FROM reactions WHERE community_id = $1 AND author = $2 AND origin = 'armada' LIMIT $3"), &[&cid, &author, &limit])
-            .await?;
-        Ok(rows.iter().map(ReactionRow::from).collect())
-    }
-
-    /// Matrix events whose Armada rumor has expired (CORD-08), oldest first.
-    pub async fn expired_messages(&self, cid: &str, now: u64, limit: i64) -> Result<Vec<MessageRow>> {
-        let rows = self
-            .all(
-                &format!("SELECT {MESSAGE_COLS} FROM messages WHERE community_id = $1 AND expires_at IS NOT NULL AND expires_at <= $2 ORDER BY expires_at LIMIT $3"),
-                &[&cid, &(now as i64), &limit],
-            )
-            .await?;
-        Ok(rows.iter().map(MessageRow::from).collect())
-    }
-
-    pub async fn delete_message_event(&self, room: &str, event_id: &str) -> Result<()> {
-        self.exec("DELETE FROM messages WHERE room_id = $1 AND event_id = $2", &[&room, &event_id]).await?;
-        Ok(())
     }
 
     // ── Reactions ───────────────────────────────────────────────────────────
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn insert_reaction(&self, room: &str, event_id: &str, cid: &str, rumor_id: &str, target: &str, author: &str, key: &str, origin: &str) -> Result<()> {
+    pub async fn insert_reaction(
+        &self,
+        room: &str,
+        event_id: &str,
+        cid: &str,
+        rumor_id: &str,
+        target: &str,
+        author: &str,
+        key: &str,
+        origin: &str,
+        expires_at: Option<u64>,
+    ) -> Result<()> {
         self.exec(
-            "INSERT INTO reactions (room_id, event_id, community_id, rumor_id, target_rumor_id, author, key, origin) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
-            &[&room, &event_id, &cid, &rumor_id, &target, &author, &key, &origin],
+            "INSERT INTO reactions (room_id, event_id, community_id, rumor_id, target_rumor_id, author, key, origin, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+            &[&room, &event_id, &cid, &rumor_id, &target, &author, &key, &origin, &expires_at.map(|e| e as i64)],
         )
         .await?;
         Ok(())
@@ -523,9 +615,35 @@ impl Db {
         Ok(self.one(&format!("SELECT {REACTION_COLS} FROM reactions WHERE room_id = $1 AND event_id = $2"), &[&room, &event_id]).await?.as_ref().map(ReactionRow::from))
     }
 
+    /// Whether something that Matrix sent, or was sent, is recorded.
+    pub async fn has_event(&self, room: &str, event_id: &str) -> Result<bool> {
+        let sql = "SELECT 1 FROM messages WHERE room_id = $1 AND event_id = $2 UNION ALL SELECT 1 FROM reactions WHERE room_id = $1 AND event_id = $2 LIMIT 1";
+        Ok(self.one(sql, &[&room, &event_id]).await?.is_some())
+    }
+
     pub async fn delete_reaction(&self, room: &str, event_id: &str) -> Result<()> {
         self.exec("DELETE FROM reactions WHERE room_id = $1 AND event_id = $2", &[&room, &event_id]).await?;
         Ok(())
+    }
+
+    // ── Custom emoji ────────────────────────────────────────────────────────
+
+    pub async fn insert_emoji_copy(&self, mxc: &str, source: &str, tags: &[Vec<String>]) -> Result<()> {
+        let tags = serde_json::to_value(tags)?;
+        self.exec("INSERT INTO emoji_copies (mxc, source, tags) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", &[&mxc, &source, &tags]).await?;
+        Ok(())
+    }
+
+    /// The images of Armada's emoji `sources`, the first there was of each.
+    pub async fn emoji_images(&self, sources: &[&str]) -> Result<HashMap<String, String>> {
+        let rows = self.all("SELECT DISTINCT ON (source) source, mxc FROM emoji_copies WHERE source = ANY($1) ORDER BY source, created_at", &[&sources]).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// The tags of the emoji on Armada whose images `mxcs` are.
+    pub async fn emoji_tags(&self, mxcs: &[&str]) -> Result<HashMap<String, Vec<Vec<String>>>> {
+        let rows = self.all("SELECT mxc, tags FROM emoji_copies WHERE mxc = ANY($1)", &[&mxcs]).await?;
+        Ok(rows.iter().filter_map(|r| Some((r.get(0), serde_json::from_value(r.get(1)).ok()?))).collect())
     }
 
     // ── Ghosts and puppets ──────────────────────────────────────────────────
@@ -555,6 +673,11 @@ impl Db {
 
     pub async fn puppet_mxid(&self, pubkey: &str) -> Result<Option<String>> {
         Ok(self.one("SELECT mxid FROM puppets WHERE pubkey = $1", &[&pubkey]).await?.map(|r| r.get(0)))
+    }
+
+    /// Those of `pubkeys` that are puppets.
+    pub async fn puppets_among(&self, pubkeys: &[String]) -> Result<HashSet<String>> {
+        Ok(self.all("SELECT pubkey FROM puppets WHERE pubkey = ANY($1)", &[&pubkeys]).await?.iter().map(|r| r.get(0)).collect())
     }
 
     /// The Matrix users behind whichever of `pubkeys` are puppets.
@@ -692,7 +815,7 @@ impl Db {
 }
 
 const COMMUNITY_COLS: &str = "community_id, membership, status, approval_code, requested_by, approved_by, space_room_id, management_room, mode, bridged_role, status_reason";
-const MESSAGE_COLS: &str = "room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at, rumor_ms";
+const MESSAGE_COLS: &str = "room_id, event_id, community_id, channel_id, rumor_id, part, kind, author, origin, thread_root, expires_at, why, rumor_ms, edited_ms, shows";
 const REACTION_COLS: &str = "room_id, event_id, community_id, rumor_id, target_rumor_id, author, key, origin";
 
 impl From<&Row> for CommunityRow {
@@ -727,7 +850,10 @@ impl From<&Row> for MessageRow {
             origin: r.get(8),
             thread_root: r.get(9),
             expires_at: r.get(10),
-            rumor_ms: r.get(11),
+            why: r.get(11),
+            rumor_ms: r.get(12),
+            edited_ms: r.get(13),
+            shows: r.get(14),
         }
     }
 }

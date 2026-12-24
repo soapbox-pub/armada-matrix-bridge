@@ -42,22 +42,22 @@ Either way:
 
 | Armada | Matrix |
 |---|---|
-| Message (kind 9), markdown, spoilers, `nostr:` mentions | `m.text` with HTML and pills |
+| Message (kind 9), markdown, spoilers, `nostr:` mentions | `m.text` with HTML and pills; `/me` is an `m.emote` |
 | Shared time (a `time` tag or `<t:…>`) | The moment in UTC, as text |
 | Role mention (`@Role` and a `role` tag) | `@Role` text that pings the Matrix users holding the Role; `@Role` written on Matrix pings it on Armada where its writer may |
 | Inline reply (NIP-C7 `q`) | Reply |
 | Thread reply (kind 1111) | Thread |
-| Attachment (NIP-92 `imeta`, client-encrypted) | `m.image` / `m.video` / `m.audio` / `m.file` (encrypted in encrypted rooms) |
+| Attachment (NIP-92 `imeta`, client-encrypted) | `m.image` / `m.video` / `m.audio` / `m.file` (encrypted in encrypted rooms); a covered one is a file named `SPOILER_…` |
 | Custom emoji: a community's own, which are encrypted (CORD-04 §11), or public (NIP-30) | Inline emoticons, copied to the homeserver; one from Matrix is public on Armada |
 | Reaction (kind 7) | `m.reaction`, with a custom emoji's image (MSC4027) |
-| Edit (kind 3302) | `m.replace`; text added to a message that was only files is a reply to them |
+| Edit (kind 3302), of a message's files too | `m.replace`, a redaction for a file it takes away, and a reply for what it adds |
 | Delete (kind 5), by the author or a moderator | Redaction |
 | Typing (kind 23311) | Typing |
-| Poll (kind 1068) | Text summary |
+| Poll (kind 1068) | Its question and options as text, both ways |
 | Disappearing messages (CORD-08) | Redacted on Matrix when they expire on Armada |
 | Kick or ban of a member | Their Armada user is removed from the rooms; a ban also redacts what they posted |
 | Nickname and its picture (CORD-04 §10) | Their Armada user's name and avatar in that community's rooms; a Matrix user's name and avatar are their puppet's |
-| Channels, names, order, community name/description/icon | Rooms, names, space order, space name/topic/avatar |
+| Channels, names, order, community name/description/icon | Rooms, names, space order, space name/topic, and its avatar when it is made |
 
 Every Matrix → Armada message carries a NIP-48 `proxy` tag linking back to its
 Matrix event, which Armada shows as a "via Matrix" pill.
@@ -104,8 +104,8 @@ onto a Matrix homeserver, so:
 - **Private channels are opt-in.** Channels everyone on Armada can see are
   bridged after approval. A private channel, or one only some Roles can see,
   is bridged only when an Armada admin runs `/bridge include` inside it. Its
-  room topic warns that everyone in the room can read it. Voice channels get
-  no room.
+  room topic warns that everyone in the room can read it. A voice channel's
+  chat gets a room like any other.
 - **Armada stays in control.**
   - `/bridge exclude` stops a channel and `/bridge revoke` stops everything.
   - Kicking the bridge's npub, banning it, removing it in a key rotation, or
@@ -114,9 +114,12 @@ onto a Matrix homeserver, so:
   portal rooms only admit members of the space.
 - **What Matrix still sees.** In unencrypted rooms the homeserver stores
   plaintext. Set `[encryption] default = true` for new rooms, or enable
-  encryption in a room.
+  encryption in a room. Custom emoji are stored unencrypted even then, as
+  Matrix has no other kind.
 - **What becomes public on Nostr:**
   - the bot's profile, DM relay list (10050), and command manifest (10304).
+  - the images of custom emoji from Matrix, uploaded to Blossom as they are.
+    Attachments are encrypted first.
   - Matrix users' names and avatars stay inside the community: each puppet's
     is its Nickname, sealed on the Guestbook, the avatar encrypted on Blossom.
   - Message content never leaves the encrypted Concord streams.
@@ -269,9 +272,9 @@ The workspace has three crates.
     pause, a departed writer, or a read-only channel's non-writers, and no
     reaction from someone without Add Reactions. What doesn't stand yet waits
     and is judged again as the ledger, Roster or Guestbook moves; what stops
-    standing is redacted. From Matrix it sends only what Armada will take, at a
-    restricted channel's writer address (with a whole or scoped certificate)
-    when the sender holds its key.
+    standing in a restricted channel is redacted. From Matrix it sends only
+    what Armada will take, at a restricted channel's writer address (with a
+    whole or scoped certificate) when the sender holds its key.
   - **Deleted channels:** when Armada deletes a channel, its room stays on
     Matrix as an archive, and the bridge deletes the wraps it sent there from
     the relays (by the owner key each was given, CORD-01 §Deletions) and the
@@ -298,7 +301,7 @@ bun tools/vectors/gen.ts > crates/concord/tests/vectors/armada.json   # run from
 
 ## Not yet
 
-- **Matrix polls:** Armada polls arrive as text, and votes aren't bridged.
+- **Votes in polls** aren't bridged.
 - **Zaps, calendar events, voice/video calls and Mini Apps** aren't bridged.
 - **Double puppeting:** Matrix users posting under their own existing Armada
   key, instead of a derived one.

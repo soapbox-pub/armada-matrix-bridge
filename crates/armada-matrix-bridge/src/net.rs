@@ -31,14 +31,76 @@ use anyhow::{Context, anyhow, bail};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode};
+use tokio::time::Instant;
 use url::{Host, Url};
 
 /// Redirect hops honored before a fetch is abandoned.
 const MAX_REDIRECTS: usize = 3;
 
-/// Whole-operation budget for a guarded fetch: DNS, every redirect hop, and the
-/// body read share it. The byte counter bounds bytes, not time.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a guarded fetch waits at most: DNS, every redirect hop, and the body
+/// read share it. A body that comes at [`PACE`] isn't waited for, however large.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Bytes a second.
+const PACE: usize = 1_000_000;
+
+/// How long this much may take to come or go.
+pub fn at_pace(bytes: usize) -> Duration {
+    Duration::from_secs_f64(bytes as f64 / PACE as f64)
+}
+
+/// How much longer a community waits for servers its members name. Its messages are
+/// handled one after another, so one with a file on a server that never answers
+/// holds up all that come after it. What is left is slowly earned back.
+pub struct Patience {
+    left: Duration,
+    /// What each message has at least, so that a server that answers at once is
+    /// heard whatever others did before.
+    least: Duration,
+    at: Instant,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Patience { left: Self::MOST, least: Duration::from_secs(2), at: Instant::now() }
+    }
+}
+
+impl Patience {
+    const MOST: Duration = Duration::from_secs(120);
+    /// A second is earned back in this many.
+    const EARNED_IN: u32 = 5;
+
+    /// For the homeserver, which does answer, but may be slow to.
+    pub fn of_homeserver() -> Self {
+        Patience { least: Duration::from_secs(10), ..Default::default() }
+    }
+
+    /// To be called for each message.
+    pub fn renew(&mut self) {
+        let now = Instant::now();
+        self.left = (self.left + (now - self.at) / Self::EARNED_IN).clamp(self.least, Self::MOST);
+        self.at = now;
+    }
+
+    /// What `work` comes to, if it does in time, which is `most` at most.
+    pub async fn wait<T>(&mut self, most: Duration, work: impl Future<Output = T>) -> Option<T> {
+        let started = Instant::now();
+        let done = tokio::time::timeout(self.left.min(most), work).await.ok();
+        self.left = self.left.saturating_sub(started.elapsed());
+        done
+    }
+
+    /// What `work` fetches, which is told how long to wait, `most` at most. The time a
+    /// large file takes isn't waiting.
+    pub async fn fetch<F: Future<Output = anyhow::Result<Fetched>>>(&mut self, most: Duration, work: impl FnOnce(Duration) -> F) -> anyhow::Result<Fetched> {
+        let started = Instant::now();
+        let fetched = work(self.left.min(most)).await;
+        let bytes = fetched.as_ref().map_or(0, |fetched| fetched.body.len());
+        self.left = self.left.saturating_sub(started.elapsed().saturating_sub(at_pace(bytes)));
+        fetched
+    }
+}
 
 /// Whether an IP literal is one we refuse to originate requests to: loopback,
 /// link-local (including the cloud metadata service on 169.254.169.254),
@@ -437,29 +499,40 @@ pub struct Fetched {
     pub mime: Option<String>,
 }
 
-/// GET an untrusted URL with the guard applied at every hop, reading the body
-/// through a running byte counter: `content-length` is the server's word, and
-/// absent from a chunked response.
-pub async fn safe_fetch(raw: &str, max_bytes: u64, timeout: Duration) -> anyhow::Result<Fetched> {
-    fetch_with(raw, max_bytes, timeout, Reach::Public).await
+/// GET an untrusted URL with the guard applied at every hop. `patience` is how long
+/// to wait, on top of the time that what has come of the body takes at [`PACE`].
+pub async fn safe_fetch(raw: &str, max_bytes: u64, patience: Duration) -> anyhow::Result<Fetched> {
+    fetch_with(raw, max_bytes, patience, Reach::Public).await
 }
 
-async fn fetch_with(raw: &str, max_bytes: u64, timeout: Duration, reach: Reach) -> anyhow::Result<Fetched> {
-    // One budget for the whole operation, not one per hop.
-    let fetch = async {
-        let mut res = guarded_fetch(raw, &Method::GET, &HeaderMap::new(), reach, MAX_REDIRECTS).await?;
-        if !res.status().is_success() {
-            bail!("download {raw}: HTTP {}", res.status().as_u16());
+async fn fetch_with(raw: &str, max_bytes: u64, patience: Duration, reach: Reach) -> anyhow::Result<Fetched> {
+    let headers = HeaderMap::new();
+    read_whole(guarded_fetch(raw, &Method::GET, &headers, reach, MAX_REDIRECTS), max_bytes, patience).await.with_context(|| format!("download {raw}"))
+}
+
+/// The body of the response to `request`, if it is a success, read through a running
+/// byte counter: `content-length` is the server's word, and absent from a chunked
+/// response. One limit for the whole operation, not one per hop.
+pub async fn read_whole(request: impl Future<Output = anyhow::Result<reqwest::Response>>, max_bytes: u64, patience: Duration) -> anyhow::Result<Fetched> {
+    let until = Instant::now() + patience;
+    let late = |_| anyhow!("timed out");
+    let mut res = tokio::time::timeout_at(until, request).await.map_err(late)??;
+    if !res.status().is_success() {
+        bail!("HTTP {}", res.status().as_u16());
+    }
+    let declared = res.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    if let Some(declared) = declared.filter(|&d| d > max_bytes) {
+        bail!("{declared} bytes exceeds cap");
+    }
+    let mime = mime_of(res.headers());
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout_at(until + at_pace(body.len()), res.chunk()).await.map_err(late)?? {
+        if (body.len() + chunk.len()) as u64 > max_bytes {
+            bail!("body exceeds cap");
         }
-        let declared = res.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
-        if let Some(declared) = declared.filter(|&d| d > max_bytes) {
-            bail!("download {raw}: {declared} bytes exceeds cap");
-        }
-        let mime = mime_of(res.headers());
-        let body = read_capped(&mut res, max_bytes, raw).await?;
-        Ok(Fetched { body, mime })
-    };
-    tokio::time::timeout(timeout, fetch).await.map_err(|_| anyhow!("download {raw}: timed out"))?
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Fetched { body, mime })
 }
 
 /// Send one request to an untrusted URL's vetted, pinned address and answer its
@@ -473,19 +546,6 @@ async fn request_with(raw: &str, method: Method, headers: HeaderMap, timeout: Du
     tokio::time::timeout(timeout, async { Ok(guarded_fetch(raw, &method, &headers, reach, 0).await?.status()) })
         .await
         .map_err(|_| anyhow!("{method} {raw}: timed out"))?
-}
-
-/// Read a response body through a running byte counter, abandoning the stream
-/// the moment it goes over.
-async fn read_capped(res: &mut reqwest::Response, max_bytes: u64, label: &str) -> anyhow::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    while let Some(chunk) = res.chunk().await.with_context(|| format!("download {label}"))? {
-        if (body.len() + chunk.len()) as u64 > max_bytes {
-            bail!("download {label}: body exceeds cap");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 /// The media type of a response: `content-type` up to any parameters.
@@ -531,6 +591,8 @@ pub(crate) mod test_server {
         Endless,
         /// A 200 that promises a body and never sends a byte of it.
         Stall,
+        /// A 200 whose body comes a piece at a time, each after a while.
+        Pieces(Vec<Vec<u8>>, std::time::Duration),
     }
 
     impl Reply {
@@ -636,6 +698,13 @@ pub(crate) mod test_server {
                     stream.write_all(b"\r\n").await?;
                 }
             }
+            Reply::Pieces(pieces, pause) => {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n").await?;
+                for piece in pieces {
+                    tokio::time::sleep(pause).await;
+                    stream.write_all(&piece).await?;
+                }
+            }
             Reply::Stall => {
                 stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n").await?;
                 std::future::pending::<()>().await;
@@ -647,7 +716,7 @@ pub(crate) mod test_server {
 
 #[cfg(test)]
 mod tests {
-    use super::test_server::{Reply, serve};
+    use super::test_server::{Reply, Request, serve};
     use super::*;
 
     const BUDGET: Duration = Duration::from_secs(30);
@@ -895,6 +964,40 @@ mod tests {
     async fn abandons_a_fetch_that_outlives_its_budget() {
         let server = serve(|_| Reply::Stall).await;
         assert_err_contains(fetch_with(&server.url, 1024, Duration::from_millis(200), Reach::Loopback).await, "timed out");
+    }
+
+    // What a large file takes to send isn't waiting; a trickle is.
+    #[tokio::test]
+    async fn a_body_may_take_longer_than_the_patience_for_it_but_not_dawdle() {
+        let pieces = |len: usize| move |_: &Request| Reply::Pieces(vec![vec![7; len]; 6], Duration::from_millis(100));
+        let patience = Duration::from_millis(250);
+        let large = serve(pieces(300_000)).await;
+        assert_eq!(fetch_with(&large.url, 10_000_000, patience, Reach::Loopback).await.unwrap().body.len(), 1_800_000);
+        let trickle = serve(pieces(1)).await;
+        assert_err_contains(fetch_with(&trickle.url, 10_000_000, patience, Reach::Loopback).await, "timed out");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn servers_that_never_answer_are_waited_for_less_and_less() {
+        async fn waited(patience: &mut Patience, most: u64) -> u64 {
+            let started = Instant::now();
+            assert!(patience.wait(Duration::from_secs(most), std::future::pending::<()>()).await.is_none());
+            started.elapsed().as_secs()
+        }
+        let mut patience = Patience::default();
+        for left in [50, 50, 20, 0, 0] {
+            assert_eq!(waited(&mut patience, 50).await, left);
+        }
+        assert_eq!(patience.wait(DEFAULT_TIMEOUT, async { "at once" }).await, Some("at once"));
+        // Each message earns back a fifth of the time since the one before, and has
+        // a little at least.
+        for left in [24, 4, 2, 2] {
+            patience.renew();
+            assert_eq!(waited(&mut patience, 200).await, left);
+        }
+        tokio::time::sleep(Duration::from_secs(100_000)).await;
+        patience.renew();
+        assert_eq!(waited(&mut patience, 200).await, 120);
     }
 
     // An authorized request goes to the vetted address with its headers, and is

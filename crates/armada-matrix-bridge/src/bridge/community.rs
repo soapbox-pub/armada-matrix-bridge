@@ -15,7 +15,8 @@ use concord::invite::{BundleChannel, InviteBundle};
 use concord::edition::{Edition, parse_edition};
 use concord::kinds::{self, Plane};
 use concord::rumor::Rumor;
-use concord::stream::{Opened, StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
+use concord::nip44::Nip44Error;
+use concord::stream::{Opened, StreamError, StreamKey, WrapOptions, open_plane_wrap, seal_and_wrap};
 use concord::Bytes32;
 use concord::guestbook::{Coalesced, FoldedTimeout, GuestbookHistory, GuestbookOpts, MemberState, OwnNickname, Picture, TimeoutBook, WantedPicture, fold_timeouts};
 use concord::judge::{Post, Verdict, judge_post};
@@ -24,6 +25,7 @@ use nostr::prelude::{Event, Filter, Keys, Kind, PublicKey, Timestamp};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+use super::to_armada::Unsent;
 use super::{Bridge, now_ms};
 use crate::db::{CommunityRow, PortalRow};
 
@@ -107,6 +109,8 @@ pub enum Msg {
     DirectInvite { invite: Box<DirectInvite>, wrap: String, held: bool },
     Command(Command, oneshot::Sender<String>),
     Tick,
+    /// The bridge stops. Answered once what came before this is done.
+    Stop(oneshot::Sender<()>),
     /// Read the Control Plane again for what a held key waits on.
     ResweepControl,
     /// A member's picture copied again in the background, or not.
@@ -184,6 +188,7 @@ pub struct Community {
     pub access: super::posting::AccessBook,
     /// Chat not shown yet that may be: judged again as things move.
     pub waiting: super::to_matrix::Waiting,
+    pub early: super::to_matrix::Early,
     /// The Role Matrix users are given (`/bridge role`).
     pub role_setting: super::auto_role::RoleSetting,
     /// (member, Role) pairs a Grant was published for, or failed, this run.
@@ -194,12 +199,19 @@ pub struct Community {
     pub settings: HashMap<String, bool>,
     pub dissolved: bool,
     pub seen: lru::LruCache<String, ()>,
-    pub typing_sent: HashMap<String, std::time::Instant>,
-    /// Matrix custom emoji mxc → its Blossom URL.
-    pub emoji_up: HashMap<String, String>,
+    pub typing_sent: HashMap<String, Instant>,
+    /// For the servers its members name.
+    pub patience: crate::net::Patience,
+    /// For the homeserver, which has files from others to ask for.
+    pub media_patience: crate::net::Patience,
+    /// The relays took a post in none of the time one is offered them, nor any since.
+    refusing: std::sync::atomic::AtomicBool,
+    /// Banned members whose ghosts have something left to take back before they leave.
+    leaving: HashSet<String>,
     subscribed: HashMap<PlaneSub, Vec<String>>,
     /// Newest chat wrap seen, for catching up after downtime.
     chat_cursor: Option<u64>,
+    cut_short: CutShort,
     /// Deleted Channels as last folded, and the deletion of the bridge's own
     /// wraps in them (CORD-03 §2).
     deleted: HashSet<String>,
@@ -216,6 +228,40 @@ pub struct Community {
     /// room once it lands. Shared through `&self`, as `ghosts::show_nickname` is.
     pictures_unshown: std::sync::Mutex<HashMap<String, Unshown>>,
 }
+
+/// What a changed fold is compared with, to act on what is new in it.
+struct Stood {
+    banned: HashSet<String>,
+    writers: HashMap<String, concord::writers::Ledger>,
+    /// See [`Community::shown`].
+    shown: HashMap<String, (Option<String>, Option<String>)>,
+}
+
+/// Reads that no relay was read to the end of, to be made again from the Tick
+/// ([`Community::read_again`]).
+#[derive(Default)]
+struct CutShort {
+    planes: bool,
+    chat: bool,
+    /// How many in a row were, and when the last was.
+    tries: u32,
+    at: Option<Instant>,
+}
+
+impl CutShort {
+    fn note(&mut self) -> &mut Self {
+        self.at = Some(Instant::now());
+        self
+    }
+
+    fn is_due_at(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| now.saturating_duration_since(at) >= REREAD_AFTER * (1 << self.tries.min(6)))
+    }
+}
+
+/// How long until a read that was cut short is made again, doubling each time to about
+/// an hour.
+const REREAD_AFTER: Duration = Duration::from_secs(60);
 
 /// A community's relays as last vetted ([`Community::vet_relays`]).
 #[derive(Default)]
@@ -482,6 +528,7 @@ impl Community {
     }
 
     async fn load(&mut self) -> Result<()> {
+        self.chat_cursor = self.b.db.cursor(&format!("{}:chat", self.id)).await?.map(|at| at.min(now_ms() / 1000));
         self.read_control_whole().await;
         for wrap in self.b.db.wraps(&self.id, "control").await? {
             if let Some(opened) = self.open_control(&wrap) {
@@ -511,19 +558,49 @@ impl Community {
     /// all read the Guestbook whole (CORD-02 §5).
     async fn read_control_whole(&mut self) {
         let relays = self.relays();
-        let wrap = Kind::Custom(kinds::WRAP);
-        let authors = |streams: Vec<StreamKey>| streams.iter().map(|s| s.pk).collect::<Vec<PublicKey>>();
-        self.b.pool.register_auth_keys(&relays, self.m.control_streams().into_iter().chain(self.m.guestbook_streams()).filter_map(|s| s.sk.map(Keys::new)).collect());
-        let reads = [
-            ("control", Filter::new().kind(wrap).authors(authors(self.m.control_streams()))),
-            ("guestbook", Filter::new().kind(wrap).authors(authors(self.m.guestbook_streams()))),
-        ];
-        for (plane, filter) in reads {
-            for event in super::query_all(&self.b.pool, &relays, filter).await {
-                if let Err(e) = self.b.db.store_wrap(&self.id, plane, &event).await {
-                    tracing::warn!(community = %self.id, error = %e, "could not store a wrap");
-                }
+        let dissolved: StreamKey = concord::derive::dissolved_group_key(&self.id_bytes).into();
+        let planes = [("control", self.m.control_streams()), ("guestbook", self.m.guestbook_streams()), ("dissolved", vec![dissolved])];
+        self.b.pool.register_auth_keys(&relays, planes.iter().flat_map(|(_, streams)| streams).filter_map(|s| s.sk.clone().map(Keys::new)).collect());
+        for (plane, streams) in planes {
+            self.read_plane_whole(&relays, plane, streams.iter().map(|s| s.pk).collect()).await;
+        }
+    }
+
+    /// Read what the relays hold at a plane's addresses whole into the store.
+    async fn read_plane_whole(&mut self, relays: &[String], plane: &str, authors: Vec<PublicKey>) {
+        let read = super::query_all(&self.b.pool, relays, Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(authors)).await;
+        for event in &read.events {
+            if let Err(e) = self.b.db.store_wrap(&self.id, plane, event).await {
+                tracing::warn!(community = %self.id, error = %e, "could not store a wrap");
             }
+        }
+        if !read.whole {
+            tracing::warn!(community = %self.id, plane, "no relay could be read to its end; trying again later");
+            self.cut_short.note().planes = true;
+        }
+    }
+
+    /// Make the reads again that were cut short.
+    async fn read_again(&mut self) {
+        let was = std::mem::take(&mut self.cut_short);
+        if was.planes {
+            let before = self.stood();
+            self.reread_whole().await;
+            self.check_dissolved().await;
+            self.fetch_rotations().await;
+            self.try_rekeys().await;
+            self.subscribe();
+            // The live subscription has nothing more to say of what this found.
+            if self.status != Status::Revoked {
+                self.act_on_fold(before).await;
+                self.on_departures().await;
+            }
+        }
+        if was.chat {
+            self.catch_up().await;
+        }
+        if self.cut_short.at.is_some() {
+            self.cut_short.tries = was.tries + 1;
         }
     }
 
@@ -537,10 +614,7 @@ impl Community {
             return;
         }
         self.b.pool.register_auth_keys(&relays, planes.values().filter_map(|(_, k)| k.sk.clone().map(Keys::new)).collect());
-        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(planes.values().map(|(_, k)| k.pk).collect::<Vec<_>>());
-        for event in super::query_all(&self.b.pool, &relays, filter).await {
-            let _ = self.b.db.store_wrap(&self.id, "access", &event).await;
-        }
+        self.read_plane_whole(&relays, "access", planes.values().map(|(_, k)| k.pk).collect()).await;
     }
 
     /// Re-read the stored access planes when the set of planes moved (a new
@@ -688,7 +762,10 @@ impl Community {
         let me = self.b.bot_hex();
         let Some(ms) = self.join_to_restore(&me) else { return };
         let rumor = concord::guestbook::join(&me, ms, None);
-        match self.publish(&rumor, Plane::Guestbook, &self.m.current_guestbook_stream(), &self.b.bot, WrapOptions::default()).await {
+        // It is tried again at the next Tick, so nothing need wait for it now.
+        let stream = self.m.current_guestbook_stream();
+        let published = self.publish(&rumor, Plane::Guestbook, &stream, &self.b.bot, WrapOptions::default());
+        match tokio::time::timeout(Duration::from_secs(10), published).await.map_err(anyhow::Error::from).flatten() {
             Ok(wrap) => {
                 let _ = self.b.db.store_wrap(&self.id, "guestbook", &wrap).await;
                 self.take_guestbook(&wrap);
@@ -747,6 +824,10 @@ impl Community {
         self.timeouts.prune(|a| f.moderates_members(a));
         self.regroup();
         self.channels = self.m.channels(Some(&self.folded));
+        for channel in &mut self.channels {
+            // The database holds no NUL: a room made for a name with one couldn't be recorded.
+            channel.name.retain(|c| !c.is_control());
+        }
         self.routes.clear();
         for ch in &self.channels {
             for pk in chat_addresses(ch) {
@@ -814,6 +895,12 @@ impl Community {
             want.retain(|(plane, _, _)| !matches!(plane, PlaneSub::Chat | PlaneSub::Live));
         }
         for (plane, mut pks, filters) in want {
+            if pks.is_empty() {
+                if self.subscribed.remove(&plane).is_some() {
+                    self.b.pool.unsubscribe(&sub_id(&self.id, plane));
+                }
+                continue;
+            }
             pks.sort();
             pks.push(relays.join(","));
             if self.subscribed.get(&plane) == Some(&pks) {
@@ -835,8 +922,12 @@ impl Community {
             return;
         }
         let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(authors).since(Timestamp::from(since));
-        let mut events = super::query_all(&self.b.pool, &self.relays(), filter).await;
-        events.sort_by_key(|e| e.created_at);
+        let relay_pool::Read { mut events, whole } = super::query_all(&self.b.pool, &self.relays(), filter).await;
+        if !whole {
+            tracing::warn!(community = %self.id, "no relay could be read to its end; catching up again later");
+            self.cut_short.note().chat = true;
+        }
+        super::to_matrix::oldest_first(self, &mut events);
         tracing::info!(community = %self.id, count = events.len(), "catching up on chat");
         let deleted = super::to_matrix::deletions(self, &events);
         for event in events {
@@ -844,7 +935,7 @@ impl Community {
             if let Err(e) = super::to_matrix::handle_backfill(self, event, &deleted).await {
                 tracing::debug!(community = %self.id, error = %format!("{e:#}"), "a caught-up post failed");
             }
-            if let Some(moved) = advanced(self.chat_cursor, created, now_ms() / 1000) {
+            if whole && let Some(moved) = advanced(self.chat_cursor, created, now_ms() / 1000) {
                 self.chat_cursor = Some(moved);
             }
         }
@@ -857,7 +948,7 @@ impl Community {
     // ── Publishing ──────────────────────────────────────────────────────────
 
     /// Seal `rumor` as `author`, wrap it at `stream`, and publish to the community's
-    /// relays. Succeeds if any relay accepts.
+    /// relays. Succeeds once any relay accepts it, and waits a while for one that does.
     pub async fn publish(&self, rumor: &Rumor, plane: Plane, stream: &StreamKey, author: &Keys, mut opts: WrapOptions) -> Result<Event> {
         // A chat wrap's `p` is its author's wrap-owner key, so the author (any
         // instance of this bridge) can find and delete it later (CORD-01 §Deletions).
@@ -870,12 +961,15 @@ impl Community {
             opts.p = Some(concord::derive::wrap_owner_key(author.secret_key(), &stream.pk.to_bytes(), &id).public_key());
             owned = true;
         }
-        let wrap = seal_and_wrap(rumor, plane, stream, author, opts)?;
+        let patience = if opts.ephemeral { SIGNAL_PATIENCE } else { PUBLISH_PATIENCE };
+        let wrap = seal_and_wrap(rumor, plane, stream, author, opts).map_err(|e| match e {
+            StreamError::Decrypt(Nip44Error::Oversize) => Unsent::TooLong.into(),
+            e => anyhow::Error::from(e),
+        })?;
         // Relays drop an event past 64 KB (CORD-02 Appendix B): refuse here,
         // where the caller can still say so.
-        anyhow::ensure!(wrap.as_json().len() <= concord::stream::MAX_EVENT_BYTES, "the message is too large for a relay event once encrypted");
-        let res = self.b.pool.publish(&self.relays(), &wrap, Duration::from_secs(10)).await;
-        anyhow::ensure!(!res.accepted.is_empty(), "no relay accepted the event: {:?}", res.rejected);
+        anyhow::ensure!(wrap.as_json().len() <= concord::stream::MAX_EVENT_BYTES, Unsent::TooLong);
+        self.offer(&wrap, patience).await?;
         if owned && let Some(channel) = rumor.tag_value("channel") {
             // Kept so a deleted Channel's can come off the relays (CORD-03 §2).
             let uploads: Vec<String> = rumor.tags_named("imeta").filter_map(concord::media::Imeta::parse).map(|m| m.url).collect();
@@ -885,6 +979,42 @@ impl Community {
             }
         }
         Ok(wrap)
+    }
+
+    /// Send `wrap` to the community's relays until one has it, for as long as there is
+    /// `patience`: they may be away, or too busy for now. Everything after it waits for
+    /// that, so once they took one in none of that time, the next are offered only once,
+    /// until they take one again.
+    async fn offer(&self, wrap: &Event, patience: Duration) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let once = self.refusing.load(Ordering::Relaxed);
+        let is_post = patience == PUBLISH_PATIENCE;
+        let patience = if once { patience.min(ONCE_PATIENCE) } else { patience };
+        let started = Instant::now();
+        let mut pause = Duration::from_secs(1);
+        loop {
+            // One that says nothing keeps the others from being offered it again no longer
+            // than that.
+            let left = patience.saturating_sub(started.elapsed()).min(ONCE_PATIENCE);
+            let refused = match self.b.pool.publish_any(&self.relays(), wrap, left).await {
+                Ok(_) => {
+                    if is_post {
+                        self.refusing.store(false, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
+                Err(refused) => refused,
+            };
+            let is_final = refused.iter().all(|(_, why)| is_final(why));
+            if is_final || once || started.elapsed() + pause >= patience {
+                if is_post && !is_final {
+                    self.refusing.store(true, Ordering::Relaxed);
+                }
+                anyhow::bail!("no relay accepted the event: {refused:?}");
+            }
+            tokio::time::sleep(pause).await;
+            pause *= 2;
+        }
     }
 
     /// Post a message into a channel as the bridge bot.
@@ -947,26 +1077,33 @@ impl Community {
     }
 
     async fn on_control_changed(&mut self) {
-        let was_banned = self.folded.banned.contains(&self.b.bot_hex());
-        let banned_before = self.folded.banned.clone();
-        let ledgers_before = self.folded.writers.clone();
-        let shown_before = self.shown();
+        let before = self.stood();
         self.refold();
-        self.rename_ghosts(&shown_before).await;
         self.take_staff_key().await;
         self.refresh_access(false).await;
         self.vet_relays().await;
         self.subscribe();
-        if !was_banned && self.folded.banned.contains(&self.b.bot_hex()) {
+        self.act_on_fold(before).await;
+    }
+
+    fn stood(&self) -> Stood {
+        Stood { banned: self.folded.banned.clone(), writers: self.folded.writers.clone(), shown: self.shown() }
+    }
+
+    /// Do what the fold calls for that it didn't `before`.
+    async fn act_on_fold(&mut self, before: Stood) {
+        self.rename_ghosts(&before.shown).await;
+        let me = self.b.bot_hex();
+        if !before.banned.contains(&me) && self.folded.banned.contains(&me) {
             self.revoke("The bridge was banned from this community on Armada.").await;
             return;
         }
-        let newly: Vec<String> = self.folded.banned.difference(&banned_before).cloned().collect();
+        let newly: Vec<String> = self.folded.banned.difference(&before.banned).cloned().collect();
         self.drop_banned(newly).await;
         self.scrub_deleted();
         // A ledger that gained an entry (a stop, a new writer) may stand behind
         // less than it did: what's mirrored there is judged again.
-        let moved: Vec<String> = self.folded.writers.iter().filter(|(ch, l)| ledgers_before.get(*ch) != Some(l)).map(|(ch, _)| ch.clone()).collect();
+        let moved: Vec<String> = self.folded.writers.iter().filter(|(ch, l)| before.writers.get(*ch) != Some(l)).map(|(ch, _)| ch.clone()).collect();
         for ch in moved {
             if let Err(e) = Box::pin(super::to_matrix::take_back(self, &ch, None)).await {
                 tracing::warn!(community = %self.id, channel = %ch, error = %format!("{e:#}"), "couldn't take back what a ledger no longer stands behind");
@@ -1023,18 +1160,33 @@ impl Community {
         out
     }
 
-    /// Take banned members off Matrix: their ghosts leave the rooms and what
-    /// they posted is redacted. A Matrix user's own puppet stays: its sends
-    /// are refused instead.
-    async fn drop_banned(&mut self, banned: Vec<String>) {
-        for hex in banned {
-            let Ok(pk) = PublicKey::from_hex(&hex) else { continue };
-            if hex == self.b.bot_hex() || self.b.db.puppet_mxid(&hex).await.ok().flatten().is_some() {
-                continue;
-            }
-            super::ghosts::remove_from_portals(self, &pk, "Banned on Armada").await;
-            if let Err(e) = super::to_matrix::redact_banned(self, &pk).await {
-                tracing::warn!(community = %self.id, member = %hex, error = %format!("{e:#}"), "couldn't take a banned member's messages off Matrix");
+    /// Take banned members off Matrix, since every honest Armada reader drops all that a
+    /// banned npub published (CORD-04 §4): what they posted is redacted, by their ghosts
+    /// while they still may, and then those leave the rooms. A Matrix user's own puppet
+    /// stays: its sends are refused instead.
+    async fn drop_banned(&mut self, mut banned: Vec<String>) {
+        let puppets: HashSet<String> = self.b.db.puppets_among(&banned).await.unwrap_or_default();
+        banned.retain(|hex| *hex != self.b.bot_hex() && !puppets.contains(hex));
+        if banned.is_empty() {
+            return;
+        }
+        let gone = async {
+            self.b.db.let_go_of(&self.id, &banned, "Banned on Armada").await?;
+            super::to_matrix::redact_due(&self.b, Some(&self.id)).await
+        };
+        if let Err(e) = gone.await {
+            tracing::warn!(community = %self.id, error = %format!("{e:#}"), "couldn't take banned members' messages off Matrix yet");
+        }
+        self.leaving.extend(banned);
+        self.see_off().await;
+    }
+
+    /// Have the ghosts of banned members leave, once they have taken back what they said.
+    async fn see_off(&mut self) {
+        for hex in std::mem::take(&mut self.leaving) {
+            let Some(pk) = PublicKey::from_hex(&hex).ok().filter(|_| self.folded.banned.contains(&hex)) else { continue };
+            if !super::ghosts::remove_from_portals(self, &pk, "Banned on Armada").await {
+                self.leaving.insert(hex);
             }
         }
     }
@@ -1050,8 +1202,8 @@ impl Community {
         let shown_before = self.shown();
         self.regroup();
         self.rename_ghosts(&shown_before).await;
-        self.on_departures().await;
-        // A departure ends a writer's standing from when it happened (CORD-03 §1).
+        // A departure ends a writer's standing from when it happened (CORD-03 §1). Before
+        // their ghost leaves the rooms: where the bot may not redact, only it can.
         let departed = match opened.rumor.kind {
             kinds::KICK => opened.rumor.tag_value("p").map(str::to_lowercase),
             kinds::JOIN_LEAVE if opened.rumor.content == "leave" => Some(opened.author().to_owned()),
@@ -1063,6 +1215,7 @@ impl Community {
                 let _ = Box::pin(super::to_matrix::take_back(self, &ch, Some(&who))).await;
             }
         }
+        self.on_departures().await;
         Box::pin(super::to_matrix::retry_waiting(self)).await;
         Ok(())
     }
@@ -1103,10 +1256,7 @@ impl Community {
         let relays = self.relays();
         let addresses = self.rekey_addresses();
         self.b.pool.register_auth_keys(&relays, addresses.iter().map(|(g, _)| g.keys.clone()).collect());
-        let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(addresses.iter().map(|(g, _)| g.pubkey()).collect::<Vec<_>>());
-        for event in super::query_all(&self.b.pool, &relays, filter).await {
-            let _ = self.b.db.store_wrap(&self.id, "rekey", &event).await;
-        }
+        self.read_plane_whole(&relays, "rekey", addresses.iter().map(|(g, _)| g.pubkey()).collect()).await;
     }
 
     /// Re-read the rekey addresses we hold wraps for and adopt any rotation.
@@ -1210,10 +1360,9 @@ impl Community {
 
     async fn on_rekey(&mut self, event: Event) -> Result<()> {
         if self.b.db.store_wrap(&self.id, "rekey", &event).await? {
+            let before = self.stood();
             self.try_rekeys().await;
-            if self.status == Status::Active {
-                let _ = super::portals::reconcile(self).await;
-            }
+            self.act_on_fold(before).await;
         }
         Ok(())
     }
@@ -1453,7 +1602,7 @@ impl Community {
         let Some(sent) = self.held_vends.iter().map(|h| h.invite.created_at).min() else { return };
         let since = Timestamp::from_secs(sent.min(now_ms() / 1000).saturating_sub(RESWEEP_MARGIN.as_secs()));
         let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(self.m.control_streams().iter().map(|s| s.pk).collect::<Vec<_>>()).since(since);
-        for event in super::query_all(&self.b.pool, &relays, filter).await {
+        for event in super::query_all(&self.b.pool, &relays, filter).await.events {
             if let Err(e) = self.on_control(event).await {
                 tracing::debug!(community = %self.id, error = %format!("{e:#}"), "a control edition read again didn't take");
             }
@@ -1608,6 +1757,7 @@ impl Community {
             let _ = self.b.db.store_wrap(&self.id, "control", w).await;
         }
         self.save().await;
+        let before = self.stood();
         self.refold();
         self.vet_relays().await;
         self.reread_whole().await;
@@ -1620,7 +1770,8 @@ impl Community {
         }
         self.fetch_rotations().await;
         self.try_rekeys().await;
-        if self.m.excluded_at.is_none() {
+        self.act_on_fold(before).await;
+        if self.m.excluded_at.is_none() && self.status != Status::Revoked {
             self.resume().await;
         }
     }
@@ -1693,80 +1844,83 @@ impl Community {
 
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
         while let Some(msg) = rx.recv().await {
-            let res = match msg {
-                Msg::Wrap { plane, relay, event } => self.on_wrap(plane, relay, *event).await,
-                Msg::Matrix(event) => {
-                    if self.status == Status::Active {
-                        super::to_armada::handle(&mut self, *event).await
-                    } else {
-                        Ok(())
-                    }
-                }
-                Msg::Typing { room, user } => {
-                    if self.status == Status::Active && self.m.excluded_at.is_none() {
-                        super::to_armada::typing(&mut self, &room, &user).await
-                    } else {
-                        Ok(())
-                    }
-                }
-                Msg::DirectInvite { invite, wrap, held } => {
-                    self.on_direct_invite(*invite, wrap, held).await;
-                    Ok(())
-                }
-                Msg::PictureCopied { pk, ox, ok } => {
-                    // Only for the picture it copied: the member may have set another since.
-                    // A statement of its own, so the lock is let go before either branch takes it.
-                    let still = self.unshown().get(&pk).is_some_and(|u| u.ox == ox);
-                    if still && ok {
-                        self.show_picture_everywhere(&pk).await;
-                    } else if still {
-                        self.note_unshown(&pk, &ox);
-                    }
-                    Ok(())
-                }
-                Msg::ResweepControl => {
-                    self.resweep_pending = false;
-                    self.last_resweep = Some(Instant::now());
-                    if self.status != Status::Revoked && !self.held_vends.is_empty() {
-                        self.reread_control().await;
-                    }
-                    Ok(())
-                }
-                Msg::Command(cmd, reply) => {
-                    let stop = matches!(cmd, Command::Expire);
-                    let _ = reply.send(self.command(cmd).await);
-                    if stop {
-                        return;
-                    }
-                    Ok(())
-                }
-                Msg::Tick => {
-                    if self.status != Status::Revoked && self.relays_vetted.due() {
-                        let before = self.relays();
-                        self.vet_relays().await;
-                        if self.relays() != before {
-                            self.subscribe();
-                        }
-                    }
-                    // Retries a Join that failed to publish; nothing when one stands.
-                    if self.status != Status::Revoked {
-                        self.restore_bot_join().await;
-                    }
-                    self.retry_held_vends().await;
-                    if self.status == Status::Active {
-                        self.retry_pictures().await;
-                    }
-                    super::to_matrix::retry_waiting(&mut self).await;
-                    self.scrub_deleted();
-                    // Also heals a reconcile that failed partway (e.g. a homeserver error).
-                    if self.status == Status::Active && let Err(e) = super::portals::reconcile(&mut self).await {
-                        tracing::warn!(community = %self.id, error = %format!("{e:#}"), "reconcile failed");
-                    }
-                    super::to_matrix::expire(&mut self).await
-                }
-            };
-            if let Err(e) = res {
+            let last = matches!(msg, Msg::Command(Command::Expire, _) | Msg::Stop(_));
+            if let Err(e) = super::guarded(self.take(msg)).await {
                 tracing::warn!(community = %self.id, error = %format!("{e:#}"), "community task error");
+            }
+            if last {
+                return;
+            }
+        }
+    }
+
+    async fn take(&mut self, msg: Msg) -> Result<()> {
+        match msg {
+            Msg::Wrap { plane, relay, event } => self.on_wrap(plane, relay, *event).await,
+            Msg::Matrix(event) if self.status == Status::Active => super::to_armada::handle(self, *event).await,
+            Msg::Matrix(_) => Ok(()),
+            Msg::Typing { room, user } if self.status == Status::Active && self.m.excluded_at.is_none() => super::to_armada::typing(self, &room, &user).await,
+            Msg::Typing { .. } => Ok(()),
+            Msg::DirectInvite { invite, wrap, held } => {
+                self.on_direct_invite(*invite, wrap, held).await;
+                Ok(())
+            }
+            Msg::PictureCopied { pk, ox, ok } => {
+                // Only for the picture it copied: the member may have set another since.
+                // A statement of its own, so the lock is let go before either branch takes it.
+                let still = self.unshown().get(&pk).is_some_and(|u| u.ox == ox);
+                if still && ok {
+                    self.show_picture_everywhere(&pk).await;
+                } else if still {
+                    self.note_unshown(&pk, &ox);
+                }
+                Ok(())
+            }
+            Msg::ResweepControl => {
+                self.resweep_pending = false;
+                self.last_resweep = Some(Instant::now());
+                if self.status != Status::Revoked && !self.held_vends.is_empty() {
+                    self.reread_control().await;
+                }
+                Ok(())
+            }
+            Msg::Command(cmd, reply) => {
+                let _ = reply.send(self.command(cmd).await);
+                Ok(())
+            }
+            Msg::Tick => {
+                if self.status != Status::Revoked && self.relays_vetted.due() {
+                    let before = self.relays();
+                    self.vet_relays().await;
+                    if self.relays() != before {
+                        self.subscribe();
+                    }
+                }
+                if self.status != Status::Revoked && self.cut_short.is_due_at(Instant::now()) {
+                    self.read_again().await;
+                }
+                // Retries a Join that failed to publish; nothing when one stands.
+                if self.status != Status::Revoked {
+                    self.restore_bot_join().await;
+                }
+                self.retry_held_vends().await;
+                if self.status == Status::Active {
+                    self.retry_pictures().await;
+                }
+                super::to_matrix::retry_waiting(self).await;
+                self.scrub_deleted();
+                self.see_off().await;
+                // Also heals a reconcile that failed partway (e.g. a homeserver error).
+                if self.status == Status::Active
+                    && let Err(e) = super::portals::reconcile(self).await
+                {
+                    tracing::warn!(community = %self.id, error = %format!("{e:#}"), "reconcile failed");
+                }
+                Ok(())
+            }
+            Msg::Stop(done) => {
+                let _ = done.send(());
+                Ok(())
             }
         }
     }
@@ -1780,7 +1934,8 @@ impl Community {
             PlaneSub::Chat => {
                 let created = event.created_at.as_secs();
                 let res = super::to_matrix::handle(self, event).await;
-                if let Some(moved) = advanced(self.chat_cursor, created, now_ms() / 1000) {
+                // Not past what is yet to be caught up on.
+                if !self.cut_short.chat && let Some(moved) = advanced(self.chat_cursor, created, now_ms() / 1000) {
                     self.chat_cursor = Some(moved);
                     let _ = self.b.db.bump_cursor(&format!("{}:chat", self.id), &relay, moved).await;
                 }
@@ -1794,6 +1949,7 @@ impl Community {
                     self.refold();
                     self.vet_relays().await;
                     self.subscribe();
+                    super::to_matrix::retry_waiting(self).await;
                     if self.status == Status::Active {
                         super::portals::reconcile(self).await?;
                     }
@@ -1802,6 +1958,21 @@ impl Community {
             }
         }
     }
+}
+
+/// How long until a community that couldn't be read is tried again.
+const LOAD_AGAIN: Duration = Duration::from_secs(10);
+
+/// How long a rumor is offered to relays that don't take it, and one that is of the
+/// moment, such as typing.
+const PUBLISH_PATIENCE: Duration = Duration::from_secs(60);
+const SIGNAL_PATIENCE: Duration = Duration::from_secs(5);
+/// How long relays have to answer each time.
+const ONCE_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Whether a relay that refuses an event for this reason (NIP-01) will again.
+fn is_final(why: &str) -> bool {
+    ["invalid:", "blocked:", "restricted:", "mute:", "pow:"].iter().any(|prefix| why.trim_start().starts_with(prefix))
 }
 
 /// Where the chat cursor moves to on a wrap dated `created`, if it does. Never
@@ -1919,6 +2090,7 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         named: HashMap::new(),
         access: Default::default(),
         waiting: Default::default(),
+        early: Default::default(),
         role_setting: super::auto_role::RoleSetting::from_column(row.bridged_role.clone()),
         grants_tried: HashSet::new(),
         portals: HashMap::new(),
@@ -1926,9 +2098,13 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
         dissolved: false,
         seen: lru::LruCache::new(NonZeroUsize::new(20_000).unwrap()),
         typing_sent: HashMap::new(),
-        emoji_up: HashMap::new(),
+        patience: Default::default(),
+        media_patience: crate::net::Patience::of_homeserver(),
+        refusing: Default::default(),
+        leaving: HashSet::new(),
         subscribed: HashMap::new(),
         chat_cursor: None,
+        cut_short: Default::default(),
         deleted: HashSet::new(),
         scrub: Arc::default(),
         relays_vetted: Default::default(),
@@ -1940,17 +2116,19 @@ fn new_community(b: Arc<Bridge>, row: &CommunityRow, m: Membership) -> Community
     }
 }
 
-/// Start the actor for a stored community.
-pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Vec<PortalRow>) {
+/// A community that is yet to load. What comes for it meanwhile waits in its mailbox,
+/// rather than being dropped unrouted: the pool never sends an event twice, nor does the
+/// homeserver.
+pub struct Opening {
+    c: Community,
+    mailbox: mpsc::UnboundedReceiver<Msg>,
+}
+
+/// Open the mailbox of a stored community, and have its rooms lead there.
+pub async fn open(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Vec<PortalRow>) -> Opening {
     let mut c = new_community(b.clone(), &row, m);
-    // Before `load` reads them, and again once the fold may name others.
-    c.vet_relays().await;
-    // The mailbox exists before anything subscribes: what relays send while
-    // the community loads waits here rather than being dropped unrouted, and
-    // the pool never sends an event twice.
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, mailbox) = mpsc::unbounded_channel();
     b.insert_handle(&c.id, CommunityHandle { id: c.id.clone(), tx }).await;
-    c.chat_cursor = b.db.cursor(&format!("{}:chat", c.id)).await.ok().flatten().map(|at| at.min(now_ms() / 1000));
     for p in portals {
         b.register_room(&p.room_id, &c.id).await;
         c.portals.insert(p.channel_id.clone(), p);
@@ -1958,37 +2136,53 @@ pub async fn spawn(b: Arc<Bridge>, row: CommunityRow, m: Membership, portals: Ve
     if let Some(space) = &c.space {
         b.register_room(space, &c.id).await;
     }
-    if let Err(e) = c.load().await {
-        tracing::error!(community = %c.id, error = %e, "failed to load community");
+    Opening { c, mailbox }
+}
+
+impl Opening {
+    pub fn id(&self) -> &str {
+        &self.c.id
     }
-    c.vet_relays().await;
-    // What landed while the bridge was down: a ban or Kick of the bridge
-    // itself, bans and Kicks of others, and a Join of its own lost since.
-    if c.status != Status::Revoked {
-        if c.folded.banned.contains(&c.b.bot_hex()) {
-            c.revoke("The bridge was banned from this community on Armada.").await;
-        } else if c.dissolved {
-            c.revoke("This community was dissolved by its owner on Armada.").await;
+
+    /// Load the community, and have it work through its mailbox from then on.
+    pub async fn start(self) {
+        let Opening { mut c, mailbox } = self;
+        // Before `load` reads them, and again once the fold may name others.
+        c.vet_relays().await;
+        // One that isn't read seems to have no Channels, which every room would be told.
+        while let Err(e) = c.load().await {
+            tracing::error!(community = %c.id, error = %format!("{e:#}"), "failed to load community; trying again");
+            tokio::time::sleep(LOAD_AGAIN).await;
         }
+        c.vet_relays().await;
+        // What landed while the bridge was down: a ban or Kick of the bridge
+        // itself, bans and Kicks of others, and a Join of its own lost since.
+        if c.status != Status::Revoked {
+            if c.folded.banned.contains(&c.b.bot_hex()) {
+                c.revoke("The bridge was banned from this community on Armada.").await;
+            } else if c.dissolved {
+                c.revoke("This community was dissolved by its owner on Armada.").await;
+            }
+        }
+        let banned: Vec<String> = c.folded.banned.iter().cloned().collect();
+        c.drop_banned(banned).await;
+        c.scrub_deleted();
+        if c.status != Status::Revoked {
+            c.on_departures().await;
+        }
+        if c.status != Status::Revoked {
+            c.restore_bot_join().await;
+        }
+        c.catch_up().await;
+        c.subscribe();
+        if c.status == Status::Active
+            && let Err(e) = super::portals::reconcile(&mut c).await
+        {
+            tracing::warn!(community = %c.id, error = %format!("{e:#}"), "reconcile failed");
+        }
+        tracing::info!(community = %c.id, name = %c.name(), status = c.status.as_str(), "community loaded");
+        tokio::spawn(c.run(mailbox));
     }
-    let banned: Vec<String> = c.folded.banned.iter().cloned().collect();
-    c.drop_banned(banned).await;
-    c.scrub_deleted();
-    if c.status != Status::Revoked {
-        c.on_departures().await;
-    }
-    if c.status != Status::Revoked {
-        c.restore_bot_join().await;
-    }
-    c.catch_up().await;
-    c.subscribe();
-    if c.status == Status::Active
-        && let Err(e) = super::portals::reconcile(&mut c).await
-    {
-        tracing::warn!(community = %c.id, error = %format!("{e:#}"), "reconcile failed");
-    }
-    tracing::info!(community = %c.id, name = %c.name(), status = c.status.as_str(), "community loaded");
-    tokio::spawn(c.run(rx));
 }
 
 /// The community's Control Plane couldn't be read to authenticate its root:
@@ -2013,7 +2207,7 @@ async fn vet_join(b: &Bridge, bundle: &concord::invite::InviteBundle, sender: Op
     let control = m.control_streams();
     b.pool.register_auth_keys(&relays, control.iter().filter_map(|s| s.sk.clone().map(Keys::new)).collect());
     let filter = Filter::new().kind(Kind::Custom(kinds::WRAP)).authors(control.iter().map(|s| s.pk).collect::<Vec<_>>());
-    let wraps = super::query_all(&b.pool, &relays, filter).await;
+    let wraps = super::query_all(&b.pool, &relays, filter).await.events;
     let editions: Vec<Edition> = wraps
         .iter()
         .filter_map(|w| {
@@ -2061,7 +2255,7 @@ pub async fn join(b: Arc<Bridge>, bundle: &concord::invite::InviteBundle, reques
     c.vet_relays().await;
     let attribution = bundle.creator_npub.as_deref().map(|creator| (creator, bundle.label.as_deref().unwrap_or("")));
     c.publish_bot_join(attribution).await.context("publishing the bridge's Join")?;
-    spawn(b, row, c.m, vec![]).await;
+    open(b, row, c.m, vec![]).await.start().await;
     Ok(code)
 }
 
@@ -2078,7 +2272,7 @@ pub async fn join_invited(b: Arc<Bridge>, invite: &DirectInvite) -> Result<()> {
     let mut c = new_community(b.clone(), &row, m);
     c.vet_relays().await;
     c.publish_bot_join(None).await.context("publishing the bridge's Join")?;
-    spawn(b, row, c.m, vec![]).await;
+    open(b, row, c.m, vec![]).await.start().await;
     Ok(())
 }
 
@@ -2094,6 +2288,16 @@ mod tests {
         assert_eq!(minutes(6), 320);
         assert_eq!(minutes(7), 360);
         assert_eq!(minutes(u32::MAX), 360);
+    }
+
+    #[test]
+    fn an_event_is_offered_again_unless_it_would_be_refused_again() {
+        for why in ["invalid: too large", "blocked: not a member", " restricted: members only", "pow: 20 bits needed"] {
+            assert!(is_final(why), "{why}");
+        }
+        for why in ["rate-limited: slow down", "error: database is busy", "timeout", "relay task stopped", "auth-required: sign in", ""] {
+            assert!(!is_final(why), "{why}");
+        }
     }
 
     #[test]
@@ -2256,6 +2460,18 @@ mod tests {
         assert!(!vetted(1).due_at(after(59)) && vetted(1).due_at(after(60)));
         assert!(!vetted(3).due_at(after(239)) && vetted(3).due_at(after(240)));
         assert!(!vetted(30).due_at(after(64 * 60 - 1)) && vetted(30).due_at(after(64 * 60)));
+    }
+
+    #[test]
+    fn a_read_cut_short_is_made_again_less_often() {
+        let at = Instant::now();
+        let cut = |tries: u32| CutShort { tries, at: Some(at), ..Default::default() };
+        let after = |secs: u64| at + Duration::from_secs(secs);
+        assert!(!CutShort::default().is_due_at(after(100_000)), "none was");
+        assert!(!cut(0).is_due_at(after(59)) && cut(0).is_due_at(after(60)));
+        assert!(!cut(2).is_due_at(after(239)) && cut(2).is_due_at(after(240)));
+        assert!(!cut(30).is_due_at(after(64 * 60 - 1)) && cut(30).is_due_at(after(64 * 60)));
+        assert!(CutShort::default().note().at.is_some());
     }
 
     #[test]

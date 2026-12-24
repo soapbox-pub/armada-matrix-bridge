@@ -6,11 +6,12 @@ mod matrix;
 mod net;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nostr::nips::nip19::ToBech32;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use config::{Config, Registration};
 
@@ -123,6 +124,21 @@ async fn serve_control(b: std::sync::Arc<bridge::Bridge>) -> Result<()> {
     }
 }
 
+/// How long a bridge that is told to stop takes to send on what it has from Matrix, which
+/// the homeserver won't send again.
+const STOP_WITHIN: Duration = Duration::from_secs(20);
+
+/// Told to stop, by Ctrl-C or a service manager.
+async fn told_to_stop() -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted?,
+        _ = term.recv() => {}
+    }
+    Ok(())
+}
+
 async fn run(config: Config, keyring: keys::KeyRing) -> Result<()> {
     let registration = Registration::load(&config.appservice.registration)?;
     let bot = bot_keys(&config, &keyring)?;
@@ -148,7 +164,7 @@ async fn run(config: Config, keyring: keys::KeyRing) -> Result<()> {
     if let Err(e) = b.mx.ping(&registration.id).await {
         tracing::warn!(error = %e, "the homeserver couldn't reach the appservice (check `url` in the registration)");
     }
-    b.start().await?;
+    let opened = b.start().await?;
     let control = b.clone();
     tokio::spawn(async move {
         if let Err(e) = serve_control(control).await {
@@ -157,9 +173,25 @@ async fn run(config: Config, keyring: keys::KeyRing) -> Result<()> {
     });
     tokio::spawn(b.clone().run_nostr(pool_rx));
     tokio::spawn(b.clone().run_ticks());
+    tokio::spawn(b.clone().run_expiry());
+    let (stop, stopped) = oneshot::channel();
+    let mut matrix = tokio::spawn(b.clone().run_matrix(txn_rx, stopped));
+    bridge::Bridge::load(opened);
     tokio::select! {
-        _ = b.clone().run_matrix(txn_rx) => {}
-        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+        ended = &mut matrix => {
+            ended.context("taking events from the homeserver")?;
+            anyhow::bail!("the appservice server stopped");
+        }
+        told = told_to_stop() => told?,
+    }
+    tracing::info!("shutting down");
+    let _ = stop.send(());
+    let done = async {
+        let _ = matrix.await;
+        b.stop().await;
+    };
+    if tokio::time::timeout(STOP_WITHIN, done).await.is_err() {
+        tracing::warn!("stopped with messages left that had come from Matrix");
     }
     Ok(())
 }

@@ -1,24 +1,18 @@
 //! Text conversion. Armada messages are markdown with NIP-21 `nostr:` mentions,
 //! `:shortcode:` emoji and shared times; Matrix messages carry a plain `body` and
-//! optional HTML, with matrix.to pills and emoji as inline images.
+//! optional HTML, with matrix.to pills and emoji as inline images. The other way
+//! is in [`super::html`].
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
 
-use concord::drawn::{Drawn, drawn, links};
-use concord::markdown::{code_ranges, within};
+use concord::drawn::{Drawn, drawn};
+use concord::markdown::code_ranges;
+use concord::reader::{self, Block, Inline, List, Style, place};
 use concord::times::utc_text;
-use htmd::element_handler::{HandlerResult, Handlers};
-use html5ever::tendril::TendrilSink;
-use html5ever::{ParseOpts, parse_document};
-use htmd::{Element, HtmlToMarkdown};
-use markup5ever_rcdom::{Node, NodeData, RcDom};
 use nostr::nips::nip19::{FromBech32, Nip19Profile, ToBech32};
 use nostr::prelude::PublicKey;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, TextMergeStream, html};
 use serde_json::{Value, json};
 
 /// A mention resolved for Matrix.
@@ -36,13 +30,16 @@ pub struct Rendered {
     pub mentioned: Vec<String>,
 }
 
+/// The most people a message pings. Naming them takes room in it, which is limited.
+const PINGS_MAX: usize = 50;
+
 impl Rendered {
     /// The content of a message that says it, and pings who it mentions.
-    pub fn message(mut self) -> Value {
-        self.mentioned.sort();
-        self.mentioned.dedup();
-        let mut content = self.content("m.text");
-        content["m.mentions"] = json!({ "user_ids": self.mentioned });
+    pub fn message(&self, msgtype: &str) -> Value {
+        let mut content = self.content(msgtype);
+        let mut named = HashSet::new();
+        let pinged: Vec<&String> = self.mentioned.iter().filter(|mxid| named.insert(*mxid)).take(PINGS_MAX).collect();
+        content["m.mentions"] = json!({ "user_ids": pinged });
         content
     }
 
@@ -57,19 +54,56 @@ impl Rendered {
     }
 }
 
-/// `content`, without its HTML if that would take it over `max` bytes: an emoji is
-/// two characters in a message and a whole image tag in HTML.
+/// Where the body has what the HTML hides.
+const SPOILER: &str = "[Spoiler]";
+
+/// `content` as it fits in `max` bytes: without its HTML if need be, since an emoji
+/// is two characters in a message and a whole image tag there. What an edit says to
+/// clients that know none is the first to go.
 pub fn fitting(content: &Value, max: usize) -> Cow<'_, Value> {
-    if content.to_string().len() <= max {
+    let fits = |content: &Value| content.to_string().len() <= max;
+    if fits(content) {
         return Cow::Borrowed(content);
     }
-    let mut plain = content.clone();
-    for at in ["", "/m.new_content"] {
-        if let Some(said) = plain.pointer_mut(at).and_then(Value::as_object_mut) {
-            said.retain(|name, _| name != "format" && name != "formatted_body");
+    let mut less = content.clone();
+    drop_html(&mut less);
+    if content["m.new_content"].is_object() && !fits(&less) {
+        let start: String = less["body"].as_str().unwrap_or_default().chars().take(100).collect();
+        less["body"] = json!(start + "…");
+        if !fits(&less) {
+            drop_html(&mut less["m.new_content"]);
         }
     }
-    Cow::Owned(plain)
+    // The names of who is mentioned can make its text longer than any on Armada.
+    if !fits(&less) {
+        cut(&mut less, max / 8);
+        if less["m.new_content"].is_object() {
+            cut(&mut less["m.new_content"], max / 8);
+        }
+    }
+    Cow::Owned(less)
+}
+
+/// Leaves of what is `said` that many characters, of which none is over six bytes.
+fn cut(said: &mut Value, chars: usize) {
+    if let Some(Value::String(body)) = said.get_mut("body")
+        && let Some((at, _)) = body.char_indices().nth(chars)
+    {
+        body.truncate(at);
+        body.push('…');
+    }
+}
+
+/// Leaves of what is `said` its body, which is where to tell that text is missing.
+fn drop_html(said: &mut Value) {
+    let Some(said) = said.as_object_mut() else { return };
+    said.remove("format");
+    let html = said.remove("formatted_body");
+    if html.as_ref().and_then(Value::as_str).is_some_and(|html| html.contains("data-mx-spoiler"))
+        && let Some(Value::String(body)) = said.get_mut("body")
+    {
+        *body = body.replace(SPOILER, "[Spoiler, too long to show here]");
+    }
 }
 
 /// Every pubkey mentioned as `nostr:npub1…` / `nostr:nprofile1…` in `content`, with
@@ -101,323 +135,257 @@ fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Around the number of a token: private-use characters, which markdown leaves alone.
-const OPEN: char = '\u{E000}';
-const CLOSE: char = '\u{E001}';
+/// Render Armada markdown, which may be `loose` ([`concord::drawn::is_loose`]), for
+/// Matrix: a mention as its pill, a shared time as its UTC text, an emoji as its image in
+/// the media repository (`emoji`, by shortcode) and a spoiler hidden. `tags` say where the
+/// times in `content` are.
+pub fn armada_to_matrix(content: &str, tags: &[Vec<String>], loose: bool, pills: &HashMap<PublicKey, Pill>, emoji: &HashMap<String, String>) -> Rendered {
+    let mut writer = Writer { content, shown: shown(content, tags, pills, emoji), html: String::new(), rich: false, body: Vec::new(), hidden: false, mentioned: Vec::new() };
+    writer.blocks(&reader::read(content, loose));
+    let Writer { html, rich, body: instead, mentioned, .. } = writer;
 
-/// What a stretch of a message is in HTML and in text. A token goes through
-/// markdown for it, and it takes the token's place after.
-#[derive(Clone, Default)]
-struct Token {
-    markup: String,
-    text: String,
-    /// Where the `||` that may start or end a spoiler is in the body.
-    bars: Option<usize>,
-}
-
-/// The token `text` starts with, by number, and what follows it.
-fn token(text: &str) -> Option<(usize, &str)> {
-    let text = text.strip_prefix(OPEN)?;
-    let (n, after) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
-    Some((n.parse().ok()?, after.strip_prefix(CLOSE)?))
-}
-
-/// Render Armada markdown for Matrix: a mention as its pill, a shared time as its
-/// UTC text, an emoji as its image in the media repository (`emoji`, by
-/// shortcode) and a spoiler hidden. `tags` say where the times in `content` are.
-pub fn armada_to_matrix(content: &str, tags: &[Vec<String>], pills: &HashMap<PublicKey, Pill>, emoji: &HashMap<String, String>) -> Rendered {
-    enum Piece<'a> {
-        Mention(PublicKey),
-        Drawn(Drawn<'a>),
-        Link,
-        Bars,
-    }
-    let (code, links) = (code_ranges(content), links(content));
-    let in_text = |at: &Range<usize>| !within(&code, at.start) && !within(&links, at.start);
-    let mut pieces: Vec<(Range<usize>, Piece)> = find_mentions(content).into_iter().map(|(at, pk)| (at, Piece::Mention(pk))).collect();
-    pieces.extend(bars(content).into_iter().map(|at| (at, Piece::Bars)));
-    pieces.retain(|(at, _)| in_text(at));
-    pieces.extend(drawn(content, tags).into_iter().map(|(at, what)| (at, Piece::Drawn(what))));
-    pieces.extend(links.iter().map(|at| (at.clone(), Piece::Link)));
-    pieces.sort_by_key(|(at, _)| at.start);
-
-    let (mut body, mut md) = (String::new(), String::new());
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut mentioned = Vec::new();
+    let mut body = String::new();
     let mut last = 0;
-    for (at, piece) in pieces {
-        let mut markup = None;
-        let mut bars = None;
-        let text = match piece {
-            _ if at.start < last => continue,
-            Piece::Mention(pk) => match pills.get(&pk) {
-                Some(Pill { mxid, name }) => {
-                    mentioned.push(mxid.clone());
-                    markup = Some(format!("<a href=\"https://matrix.to/#/{}\">{}</a>", escape_html(mxid), escape_html(name)));
-                    name.clone()
-                }
-                None => pk.to_bech32().map(|n| format!("{}…", &n[..12])).unwrap_or_default(),
-            },
-            Piece::Drawn(Drawn::Time(time)) => utc_text(time.unix).unwrap_or_default(),
-            Piece::Drawn(Drawn::Emoji(code)) => match emoji.get(code) {
-                Some(mxc) => {
-                    markup = Some(format!("<img data-mx-emoticon src=\"{}\" alt=\":{code}:\" title=\":{code}:\" height=\"32\" />", escape_html(mxc)));
-                    format!(":{code}:")
-                }
-                None => continue,
-            },
-            Piece::Link => content[at.clone()].to_owned(),
-            Piece::Bars => {
-                markup = Some("||".to_owned());
-                bars = Some(body.len() + at.start - last);
-                "||".to_owned()
-            }
-        };
-        for out in [&mut body, &mut md] {
-            out.push_str(&content[last..at.start]);
-        }
+    for (at, text) in instead {
+        body.push_str(&content[last..at.start]);
         body.push_str(&text);
-        match markup {
-            Some(markup) => {
-                md.push_str(&format!("{OPEN}{}{CLOSE}", tokens.len()));
-                tokens.push(Token { markup, text, bars });
-            }
-            // Between `<` and `>` a link is read as it stands.
-            None if links.contains(&at) && !md.ends_with('<') => md.push_str(&unstyled(&text)),
-            None => md.push_str(&text),
-        }
         last = at.end;
     }
     body.push_str(&content[last..]);
-    md.push_str(&content[last..]);
+    // A single paragraph is a line like any other.
+    let html = match html.strip_prefix("<p>").and_then(|html| html.strip_suffix("</p>")).filter(|html| !html.contains("<p>")) {
+        Some(line) => line.to_owned(),
+        None => html,
+    };
+    Rendered { body: body.trim_start().to_owned(), html: rich.then_some(html), mentioned }
+}
 
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TABLES);
-    let underlined = |at: &Range<usize>| md[at.start..].starts_with("__");
-    let events = Parser::new_ext(&md, opts).into_offset_iter().map(|(event, at)| match event {
-        // Raw HTML in a message is text, never markup.
-        Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
-        // Armada breaks a line wherever its writer did.
-        Event::SoftBreak => Event::HardBreak,
-        // Two underscores underline there.
-        Event::Start(Tag::Strong) if underlined(&at) => Event::InlineHtml("<u>".into()),
-        Event::End(TagEnd::Strong) if underlined(&at) => Event::InlineHtml("</u>".into()),
-        event => event,
+/// What a stretch of a message is shown as on Matrix.
+struct Shown {
+    at: Range<usize>,
+    text: String,
+    /// None when that text is all it is.
+    markup: Option<String>,
+    mentions: Option<String>,
+}
+
+/// The mentions, times and emoji in `content`, in order.
+fn shown(content: &str, tags: &[Vec<String>], pills: &HashMap<PublicKey, Pill>, emoji: &HashMap<String, String>) -> Vec<Shown> {
+    let mentions = find_mentions(content).into_iter().map(|(at, pk)| match pills.get(&pk) {
+        Some(Pill { mxid, name }) => {
+            let markup = format!("<a href=\"https://matrix.to/#/{}\">{}</a>", escape_html(mxid), escape_html(name));
+            Shown { at, text: name.clone(), markup: Some(markup), mentions: Some(mxid.clone()) }
+        }
+        None => Shown { at, text: pk.to_bech32().map(|npub| format!("{}…", &npub[..12])).unwrap_or_default(), markup: None, mentions: None },
     });
-    let events: Vec<Event> = TextMergeStream::new(events).collect();
-    let spoilers = spoilers(&events, &tokens);
-    for (open, close) in &spoilers {
-        tokens[*open].markup = "<span data-mx-spoiler>".to_owned();
-        tokens[*close].markup = "</span>".to_owned();
-    }
-    let mut out = String::new();
-    html::push_html(&mut out, events.into_iter());
-    let mut out = out.trim_end().to_owned();
-    if let Some(inner) = out.strip_prefix("<p>").and_then(|s| s.strip_suffix("</p>"))
-        && !inner.contains("<p>")
-    {
-        out = inner.to_owned();
-    }
-    let out = fill_tokens(&out, &tokens);
-    let plain = escape_html(&body).replace("&quot;", "\"");
-    let html = (out.replace("<br />\n", "\n") != plain).then_some(out);
-    // Notifications show the body, so it doesn't say what is hidden.
-    for (open, close) in spoilers.into_iter().rev() {
-        if let (Some(from), Some(to)) = (tokens[open].bars, tokens[close].bars) {
-            body.replace_range(from..to + 2, "[Spoiler]");
-        }
-    }
-    Rendered { body, html, mentioned }
+    let drawn = drawn(content, tags).into_iter().filter_map(|(at, what)| {
+        let (text, markup) = match what {
+            Drawn::Time(time) => (utc_text(time.unix)?, None),
+            Drawn::Emoji(code) => {
+                let image = escape_html(emoji.get(code)?);
+                (format!(":{code}:"), Some(format!("<img data-mx-emoticon src=\"{image}\" alt=\":{code}:\" title=\":{code}:\" height=\"32\" />")))
+            }
+        };
+        Some(Shown { at, text, markup, mentions: None })
+    });
+    let mut all: Vec<Shown> = mentions.chain(drawn).collect();
+    all.sort_by_key(|shown| shown.at.start);
+    all
 }
 
-/// Each `||` in `text`, but not one within a longer run.
-fn bars(text: &str) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(start) = text[at..].find("||").map(|i| at + i) {
-        at = start + text[start..].bytes().take_while(|b| *b == b'|').count();
-        if at == start + 2 {
-            out.push(start..at);
-        }
-    }
-    out
+struct Writer<'a> {
+    content: &'a str,
+    shown: Vec<Shown>,
+    html: String,
+    /// Whether the HTML says more than the text would.
+    rich: bool,
+    /// What the body says in place of parts of `content`, in order.
+    body: Vec<(Range<usize>, String)>,
+    /// Whether what is being written is in a spoiler.
+    hidden: bool,
+    mentioned: Vec<String>,
 }
 
-/// A link for the markdown parser, which would take `__main__` in one for bold.
-/// What follows the link may be the end of the style around it.
-fn unstyled(link: &str) -> String {
-    let end = link.trim_end_matches(['*', '_', '~', '.', ',', ';', ':', '!', '?', ')', ']']).len();
-    let mut out = String::with_capacity(link.len());
-    for c in link[..end].chars() {
-        if matches!(c, '*' | '_' | '~') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out + &link[end..]
-}
-
-/// The `||` tokens that open and close a spoiler: two that stand in the same
-/// block and the same style, as nothing else can be hidden whole.
-fn spoilers(events: &[Event], tokens: &[Token]) -> Vec<(usize, usize)> {
-    // The one still open in each element we are in.
-    let mut open: Vec<Option<usize>> = vec![None];
-    let mut out = Vec::new();
-    for event in events {
-        match event {
-            Event::Start(_) => open.push(None),
-            Event::End(_) => drop(open.pop()),
-            Event::InlineHtml(tag) if tag.starts_with("</") => drop(open.pop()),
-            Event::InlineHtml(_) => open.push(None),
-            Event::Text(text) => {
-                for (at, _) in text.match_indices(OPEN) {
-                    let Some((n, _)) = token(&text[at..]).filter(|(n, _)| tokens.get(*n).is_some_and(|t| t.bars.is_some())) else { continue };
-                    let Some(before) = open.last_mut() else { continue };
-                    match before.take() {
-                        Some(first) => out.push((first, n)),
-                        None => *before = Some(n),
-                    }
+impl<'a> Writer<'a> {
+    fn blocks(&mut self, blocks: &[Block<'a>]) {
+        // Text and the small print under it are one paragraph.
+        let mut paragraph = false;
+        for block in blocks {
+            let text = matches!(block, Block::Text(_) | Block::Subtext(_));
+            self.html.push_str(match (paragraph, text) {
+                (false, true) => "<p>",
+                (true, true) => "<br />",
+                (true, false) => "</p>",
+                (false, false) => "",
+            });
+            paragraph = text;
+            match block {
+                Block::Text(said) => self.paragraphs(said),
+                Block::Subtext(said) => self.element("sub", |w| w.line(said)),
+                Block::Heading(level, said) => self.element(&format!("h{level}"), |w| w.line(said)),
+                Block::Quote(blocks) => self.element("blockquote", |w| w.blocks(blocks)),
+                Block::List(list) => self.list(list),
+                Block::Table(rows) => self.element("table", |w| w.rows(rows)),
+                Block::Code { language, code } => self.element("pre", |w| {
+                    let class = if language.is_empty() { String::new() } else { format!(" class=\"language-{language}\"") };
+                    w.element(&format!("code{class}"), |w| w.push(code));
+                }),
+                Block::Rule => {
+                    self.rich = true;
+                    self.html.push_str("<hr />");
                 }
             }
-            _ => {}
+        }
+        if paragraph {
+            self.html.push_str("</p>");
         }
     }
-    out
-}
 
-/// `html` with each token as the markup it stands for, or as text where markup
-/// can't go: inside a tag, as in a link's title.
-fn fill_tokens(html: &str, tokens: &[Token]) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut rest = html;
-    while let Some(i) = rest.find(['<', '>', OPEN]) {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        if let Some((token, after)) = token(rest).and_then(|(n, after)| Some((tokens.get(n)?, after))) {
-            out.push_str(&if in_tag { escape_html(&token.text) } else { token.markup.clone() });
-            rest = after;
-        } else {
-            let first = rest.chars().next().unwrap_or_default();
-            in_tag = if first == OPEN { in_tag } else { first == '<' };
-            out.push(first);
-            rest = &rest[first.len_utf8()..];
+    /// Writes `tag`, with its attributes, around what `inner` writes.
+    fn element(&mut self, tag: &str, inner: impl FnOnce(&mut Self)) {
+        self.rich = true;
+        self.html.push_str(&format!("<{tag}>"));
+        inner(self);
+        self.html.push_str(&format!("</{}>", tag.split(' ').next().unwrap_or(tag)));
+    }
+
+    /// Text on its own, where an empty line starts a new paragraph. One in a style
+    /// can't, and is left empty.
+    fn paragraphs(&mut self, mut said: &[Inline<'a>]) {
+        let breaks = |said: &[Inline]| said.iter().filter(|said| matches!(said, Inline::Break)).count();
+        let mut at = 0;
+        while at < said.len() {
+            let len = said[at..].iter().take_while(|said| said.is_blank()).count();
+            if breaks(&said[at..at + len]) > 1 {
+                self.line(&said[..at]);
+                self.html.push_str("</p><p>");
+                said = &said[at + len..];
+                at = 0;
+            } else {
+                at += len.max(1);
+            }
         }
+        self.line(said);
     }
-    out.push_str(rest);
-    out
-}
 
-/// Convert a Matrix message to Armada markdown. `resolve` maps an MXID (from a pill)
-/// to the pubkey that should be mentioned; returns `(content, mentioned pubkeys)`.
-pub fn matrix_to_armada(body: &str, html: Option<&str>, is_reply: bool, resolve: &dyn Fn(&str) -> Option<PublicKey>) -> (String, Vec<PublicKey>) {
-    let mut mentioned = Vec::new();
-    let formatted = html.and_then(|html| to_markdown(&replace_pills(&strip_mx_reply(html), resolve, &mut mentioned)));
-    let text = formatted.unwrap_or_else(|| if is_reply { strip_reply_fallback(body) } else { body.to_owned() });
-    (text.trim().to_owned(), mentioned)
-}
-
-/// The tree of a message's HTML, or None for one made to be costly. The parser
-/// writes a style left open anew into every block after it, so a few KB can come
-/// to gigabytes, and what reads the tree calls itself for each level.
-fn parsed(html: &str) -> Option<Rc<Node>> {
-    const TIME: Duration = Duration::from_millis(250);
-    /// As deep as the specification has a client's messages go.
-    const DEPTH: usize = 100;
-    let started = Instant::now();
-    let mut parser = parse_document(RcDom::default(), ParseOpts::default());
-    for tag in html.split_inclusive('>') {
-        parser.process(tag.into());
-        if started.elapsed() > TIME {
-            return None;
-        }
-    }
-    let root = parser.finish().document;
-    let mut level = vec![root.clone()];
-    for _ in 0..DEPTH {
-        level = level.iter().flat_map(|node| node.children.borrow().clone()).collect();
-    }
-    level.is_empty().then_some(root)
-}
-
-/// Matrix HTML as Armada's markdown, unless it can't be read.
-fn to_markdown(html: &str) -> Option<String> {
-    let marked = |mark: &'static str| move |handlers: &dyn Handlers, element: Element| Some(between(mark, &handlers.walk_children(element.node).content).into());
-    let md = HtmlToMarkdown::builder()
-        .add_handler(vec!["del", "s", "strike"], marked("~~"))
-        .add_handler(vec!["u"], marked("__"))
-        .add_handler(vec!["span"], spoiler)
-        .add_handler(vec!["a"], link)
-        .build()
-        .tree_to_markdown(&parsed(html)?);
-    Some(unescaped(&md))
-}
-
-/// `inner` with `mark` on both sides of what it says, not of the space around it.
-fn between(mark: &str, inner: &str) -> String {
-    let said = inner.trim();
-    let at = inner.len() - inner.trim_start().len();
-    if said.is_empty() { inner.to_owned() } else { format!("{}{mark}{said}{mark}{}", &inner[..at], &inner[at + said.len()..]) }
-}
-
-fn attr(element: &Element, name: &str) -> Option<String> {
-    element.attrs.iter().find(|a| &*a.name.local == name).map(|a| a.value.to_string())
-}
-
-/// A Matrix spoiler (`<span data-mx-spoiler="why">`), its reason before it.
-fn spoiler(handlers: &dyn Handlers, element: Element) -> Option<HandlerResult> {
-    let Some(reason) = attr(&element, "data-mx-spoiler") else { return handlers.fallback(element) };
-    let hidden = between("||", &handlers.walk_children(element.node).content);
-    Some(if reason.is_empty() { hidden } else { format!("({reason}) {hidden}") }.into())
-}
-
-/// A web link as Armada reads one: named by plain text on one line with no
-/// bracket in it, and its address between `<` and `>` if that has parentheses.
-fn link(handlers: &dyn Handlers, element: Element) -> Option<HandlerResult> {
-    fn text(node: &Node) -> String {
-        match &node.data {
-            NodeData::Text { contents } => contents.borrow().to_string(),
-            _ => node.children.borrow().iter().map(|child| text(child)).collect(),
-        }
-    }
-    let Some(url) = attr(&element, "href").filter(|url| url.starts_with("https://") || url.starts_with("http://")) else { return handlers.fallback(element) };
-    let name = text(element.node).replace(['\n', '\r'], " ").replace('[', "(").replace(']', ")");
-    Some(match name.trim() {
-        "" => url,
-        name if url.contains(['(', ')']) => format!("[{name}](<{url}>)"),
-        name => format!("[{name}]({url})"),
-    }.into())
-}
-
-/// Converted markdown without the backslashes Armada would show or follow: a
-/// link keeps one as part of its address, `<` needs none, and `_` needs none
-/// between letters.
-fn unescaped(md: &str) -> String {
-    let (code, links, bytes) = (code_ranges(md), links(md), md.as_bytes());
-    let letter = |at: Option<usize>| at.and_then(|at| bytes.get(at)).is_some_and(u8::is_ascii_alphanumeric);
-    let mut out = String::with_capacity(md.len());
-    let (mut last, mut at) = (0, 0);
-    while let Some(slash) = md[at..].find('\\').map(|i| at + i) {
-        let next = bytes.get(slash + 1).copied().unwrap_or_default();
-        // Past both, since what is escaped may be a backslash.
-        at = slash + 1 + usize::from(next.is_ascii() && slash + 1 < md.len());
-        let needless = match next {
-            _ if within(&code, slash) => false,
-            b'<' => true,
-            b'_' if letter(slash.checked_sub(1)) && letter(Some(slash + 2)) => true,
-            b'\\' | b'*' | b'_' | b'`' | b'[' | b']' => within(&links, slash),
-            _ => false,
+    fn list(&mut self, list: &List<'a>) {
+        let tag = match list.start {
+            None => "ul".to_owned(),
+            Some(1) => "ol".to_owned(),
+            Some(first) => format!("ol start=\"{first}\""),
         };
-        if needless {
-            out.push_str(&md[last..slash]);
-            last = slash + 1;
+        self.element(&tag, |w| {
+            for (said, under) in &list.items {
+                w.element("li", |w| {
+                    w.line(said);
+                    under.iter().for_each(|under| w.list(under));
+                });
+            }
+        });
+    }
+
+    fn rows(&mut self, rows: &[Vec<Vec<Inline<'a>>>]) {
+        let (head, body) = rows.split_at(1);
+        let width = head[0].len();
+        for (part, cell, rows) in [("thead", "th", head), ("tbody", "td", body)] {
+            if rows.is_empty() {
+                continue;
+            }
+            self.element(part, |w| {
+                for row in rows {
+                    w.element("tr", |w| row[..width].iter().for_each(|said| w.element(cell, |w| w.line(said))));
+                    // Armada leaves the others out, but the body doesn't, nor may it tell what is hidden there.
+                    let written = w.html.len();
+                    row[width..].iter().for_each(|said| w.line(said));
+                    w.html.truncate(written);
+                }
+            });
         }
     }
-    out + &md[last..]
+
+    fn line(&mut self, said: &[Inline<'a>]) {
+        for said in said {
+            match said {
+                Inline::Text(text) => self.text(text),
+                Inline::Token(token) => self.token(token),
+                Inline::Escaped(text) => {
+                    self.rich = true;
+                    self.push(text);
+                }
+                Inline::Break => self.html.push_str("<br />"),
+                Inline::Styled(style, at, inner) => self.styled(*style, at, inner),
+                Inline::Code(code) => self.element("code", |w| w.push(code)),
+                Inline::Named(name, url) => self.element(&format!("a href=\"{}\"", escape_html(url)), |w| w.push(name)),
+                Inline::Bracketed(url) if url.contains("://") && !url.starts_with(['w', 'W']) => {
+                    self.element(&format!("a href=\"{}\"", escape_html(url)), |w| w.push(url));
+                }
+                Inline::Bracketed(url) => self.push(url),
+            }
+        }
+    }
+
+    fn styled(&mut self, style: Style, at: &Range<usize>, inner: &[Inline<'a>]) {
+        let hides = style == Style::Spoiler && !self.hidden;
+        if hides {
+            // Notifications show the body, so it doesn't say what is hidden: once, wherever
+            // that goes on.
+            if self.body.last().is_none_or(|(last, _)| last != at) {
+                self.body.push((at.clone(), SPOILER.to_owned()));
+            }
+            self.hidden = true;
+        }
+        let tag = match style {
+            Style::Strong => "strong",
+            Style::Under => "u",
+            Style::Strike => "del",
+            Style::Spoiler => "span data-mx-spoiler",
+            Style::Emphasis => "em",
+        };
+        self.element(tag, |w| w.line(inner));
+        self.hidden &= !hides;
+    }
+
+    fn push(&mut self, text: &str) {
+        self.html.push_str(&escape_html(text));
+    }
+
+    /// Text of the message, with what is shown in place of parts of it.
+    fn text(&mut self, text: &'a str) {
+        let at = place(self.content, text);
+        let mut last = at.start;
+        for i in self.shown.partition_point(|shown| shown.at.start < at.start)..self.shown.len() {
+            let part = self.shown[i].at.clone();
+            if part.end > at.end {
+                break;
+            }
+            self.push(&self.content[last..part.start]);
+            self.show(i);
+            last = part.end;
+        }
+        self.push(&self.content[last..at.end]);
+    }
+
+    /// A mention, or something else that is written as it stands.
+    fn token(&mut self, token: &'a str) {
+        let at = place(self.content, token);
+        match self.shown.binary_search_by_key(&at.start, |shown| shown.at.start) {
+            Ok(i) if self.shown[i].at == at => self.show(i),
+            _ => self.push(token),
+        }
+    }
+
+    fn show(&mut self, i: usize) {
+        let Shown { at, text, markup, mentions } = &self.shown[i];
+        self.rich |= markup.is_some();
+        self.html.push_str(&markup.clone().unwrap_or_else(|| escape_html(text)));
+        if !self.hidden {
+            self.body.push((at.clone(), text.clone()));
+        }
+        self.mentioned.extend(mentions.clone());
+    }
 }
 
-/// Whether `text` names a Role as `@name` standing alone: not inside a word,
+/// Whether `text` names a Role as `@name` standing alone: not inside a word nor code,
 /// and not the start of a longer name (`@Mod` in `@Moderators` names nothing).
 /// Armada's composer tags the Roles picked from its list; plain text is all a
 /// Matrix message has, so this is what picking one looks like.
@@ -427,61 +395,17 @@ pub fn names_role(text: &str, name: &str) -> bool {
     }
     let needle = format!("@{name}");
     let word = |c: char| c.is_alphanumeric() || c == '_';
+    let code = code_ranges(text);
     text.match_indices(&needle).any(|(i, _)| {
-        text[..i].chars().next_back().is_none_or(|c| !word(c)) && text[i + needle.len()..].chars().next().is_none_or(|c| !word(c))
+        let is_code = code.iter().any(|code| code.contains(&i));
+        !is_code && text[..i].chars().next_back().is_none_or(|c| !word(c)) && text[i + needle.len()..].chars().next().is_none_or(|c| !word(c))
     })
 }
 
-/// A NIP-30 shortcode from a Matrix one (`:party_parrot:` or `party parrot`):
-/// letters, digits, `_` and `-` only.
-pub fn shortcode(s: &str) -> String {
-    let code: String = s.trim().trim_matches(':').chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    if code.trim_matches('_').is_empty() { "emoji".into() } else { code }
-}
-
-/// Matrix custom emoji (`<img data-mx-emoticon src="mxc://…" alt=":code:">`)
-/// become `:code:` in the HTML; returns it and each (shortcode, mxc).
-pub fn take_emoticons(html: &str) -> (String, Vec<(String, String)>) {
-    let mut out = String::new();
-    let mut found: Vec<(String, String)> = vec![];
-    let mut rest = html;
-    while let Some(i) = rest.find("<img") {
-        out.push_str(&rest[..i]);
-        let Some(end) = rest[i..].find('>') else {
-            rest = &rest[i..];
-            break;
-        };
-        let tag = &rest[i..i + end + 1];
-        rest = &rest[i + end + 1..];
-        let attr = |name: &str| {
-            let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
-            tag[at..].find('"').map(|len| tag[at..at + len].to_owned())
-        };
-        match (tag.contains("data-mx-emoticon"), attr("src").filter(|s| s.starts_with("mxc://"))) {
-            (true, Some(src)) => {
-                let code = shortcode(&attr("alt").or_else(|| attr("title")).unwrap_or_default());
-                out.push_str(&format!(":{code}:"));
-                if !found.iter().any(|(c, _)| *c == code) {
-                    found.push((code, src));
-                }
-            }
-            _ => out.push_str(tag),
-        }
-    }
-    out.push_str(rest);
-    (out, found)
-}
-
-fn strip_mx_reply(html: &str) -> String {
-    match (html.find("<mx-reply>"), html.find("</mx-reply>")) {
-        (Some(a), Some(b)) if b > a => format!("{}{}", &html[..a], &html[b + "</mx-reply>".len()..]),
-        _ => html.to_owned(),
-    }
-}
-
-/// Plain-text reply fallbacks are `> ` lines followed by a blank line.
+/// `body` without the message it replies to, if that is quoted before it: in `> ` lines, the
+/// first of which begins with who said it (`> <@bob:hs> …`, or `> * <@bob:hs> …`).
 pub fn strip_reply_fallback(body: &str) -> String {
-    if !body.starts_with("> ") {
+    if !["> <@", "> * <@"].iter().any(|quoted| body.starts_with(quoted)) {
         return body.to_owned();
     }
     let mut lines = body.lines().peekable();
@@ -494,51 +418,13 @@ pub fn strip_reply_fallback(body: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-fn replace_pills(html: &str, resolve: &dyn Fn(&str) -> Option<PublicKey>, mentioned: &mut Vec<PublicKey>) -> String {
-    const OPEN: &str = "<a href=\"https://matrix.to/#/";
-    let mut out = String::new();
-    let mut rest = html;
-    while let Some(i) = rest.find(OPEN) {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + OPEN.len()..];
-        let (Some(q), Some(close)) = (after.find('"'), after.find("</a>")) else {
-            out.push_str(&rest[i..]);
-            return out;
-        };
-        let target = percent_encoding::percent_decode_str(&after[..q]).decode_utf8_lossy().to_string();
-        let target = target.split(['?', '/']).next().unwrap_or("").to_owned();
-        match target.starts_with('@').then(|| resolve(&target)).flatten() {
-            Some(pk) => {
-                out.push_str(&format!("nostr:{}", pk.to_bech32().unwrap_or_default()));
-                mentioned.push(pk);
-                rest = &after[close + 4..];
-            }
-            None => {
-                out.push_str(OPEN);
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
+    use concord::drawn::is_loose;
+
     use super::*;
 
     const NPUB: &str = "npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m";
-
-    #[test]
-    fn emoticons_become_shortcodes() {
-        let html = r#"hi <img data-mx-emoticon src="mxc://hs/abc" alt=":toad hype:" title=":toad hype:" height="32" /> and <img src="mxc://hs/pic" alt="pic">"#;
-        let (out, found) = take_emoticons(html);
-        assert_eq!(out, r#"hi :toad_hype: and <img src="mxc://hs/pic" alt="pic">"#);
-        assert_eq!(found, vec![("toad_hype".to_owned(), "mxc://hs/abc".to_owned())]);
-        assert_eq!(shortcode("dave"), "dave");
-        assert_eq!(shortcode("::"), "emoji");
-    }
-
     const ALICE: &str = "<a href=\"https://matrix.to/#/@armada_x:hs\">Alice</a>";
 
     fn image(code: &str) -> String {
@@ -549,29 +435,51 @@ mod tests {
     fn render(content: &str, tags: &[Vec<String>], emoji: &[&str]) -> Rendered {
         let pills = HashMap::from([(PublicKey::from_bech32(NPUB).unwrap(), Pill { mxid: "@armada_x:hs".into(), name: "Alice".into() })]);
         let emoji = emoji.iter().map(|code| ((*code).to_owned(), format!("mxc://hs/{code}"))).collect();
-        armada_to_matrix(content, tags, &pills, &emoji)
+        armada_to_matrix(content, tags, is_loose(content, tags), &pills, &emoji)
+    }
+
+    /// The body and the HTML of `content`, in which `:cat:` is an emoji.
+    fn said(content: &str) -> (String, String) {
+        let said = render(content, &[], &["cat"]);
+        (said.body, said.html.unwrap_or_default())
+    }
+
+    fn hidden(html: &str) -> String {
+        format!("<span data-mx-spoiler>{html}</span>")
     }
 
     #[test]
     fn markdown_and_mentions_render() {
         let said = render(&format!("hi nostr:{NPUB} **bold** <b>x</b>"), &[], &[]);
         assert_eq!(said.body, "hi Alice **bold** <b>x</b>");
-        assert_eq!(said.html.unwrap(), format!("hi {ALICE} <strong>bold</strong> &lt;b&gt;x&lt;/b&gt;"));
-        assert_eq!(said.mentioned, ["@armada_x:hs"]);
+        assert_eq!(said.html.as_deref(), Some(&*format!("hi {ALICE} <strong>bold</strong> &lt;b&gt;x&lt;/b&gt;")));
+        let content = said.message("m.text");
+        assert_eq!((&content["msgtype"], &content["m.mentions"]), (&json!("m.text"), &json!({ "user_ids": ["@armada_x:hs"] })));
     }
 
     #[test]
     fn plain_text_needs_no_html_and_lines_break_where_they_did() {
         assert!(render("just \"text\" & <more>\non two lines", &[], &[]).html.is_none());
-        assert_eq!(render("one\n**two**\nthree", &[], &[]).html.unwrap(), "one<br />\n<strong>two</strong><br />\nthree");
+        assert_eq!(said("one\n**two**\nthree").1, "one<br /><strong>two</strong><br />three");
+        assert_eq!(said("a\n\nb **c\n\nd**").1, "<p>a</p><p>b <strong>c<br /><br />d</strong></p>");
+    }
+
+    #[test]
+    fn blocks_are_those_armada_shows() {
+        let (body, html) = said("# T\n> q\n3. a\n   - b\n\n|a|b|\n|-|-|\n|1|\n---\n-# s\n```js\n<x>\n```");
+        assert_eq!(body, "# T\n> q\n3. a\n   - b\n\n|a|b|\n|-|-|\n|1|\n---\n-# s\n```js\n<x>\n```", "the body stays as typed");
+        let table = "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td></td></tr></tbody></table>";
+        let list = "<ol start=\"3\"><li>a<ul><li>b</li></ul></li></ol>";
+        let code = "<pre><code class=\"language-js\">&lt;x&gt;</code></pre>";
+        assert_eq!(html, format!("<h1>T</h1><blockquote><p>q</p></blockquote>{list}{table}<hr /><p><sub>s</sub></p>{code}"));
     }
 
     #[test]
     fn emoji_are_images_and_times_text() {
         let said = render("**:party_time:**:cat-1:\n:gone: `:cat-1:` https://x.example/:cat-1:", &[], &["party_time", "cat-1"]);
-        assert_eq!(said.body, "**:party_time:**:cat-1:\n:gone: `:cat-1:` https://x.example/:cat-1:", "the body stays as typed");
+        assert_eq!(said.body, "**:party_time:**:cat-1:\n:gone: `:cat-1:` https://x.example/:cat-1:");
         let (party, cat) = (image("party_time"), image("cat-1"));
-        assert_eq!(said.html.unwrap(), format!("<strong>{party}</strong>{cat}<br />\n:gone: <code>:cat-1:</code> https://x.example/:cat-1:"));
+        assert_eq!(said.html.unwrap(), format!("<strong>{party}</strong>{cat}<br />:gone: <code>:cat-1:</code> https://x.example/:cat-1:"));
 
         let said = render("at <t:1618953630:R> `<t:0>`", &[], &["20"]);
         assert_eq!(said.body, "at 2021-04-20 21:20:30 UTC `<t:0>`", "no client here shows Discord's codes");
@@ -579,103 +487,106 @@ mod tests {
     }
 
     #[test]
-    fn markup_never_lands_inside_a_tag() {
-        let said = render(&format!("[x](https://e.example \"by nostr:{NPUB} :cat:\") :cat:"), &[], &["cat"]);
-        assert_eq!(said.html.unwrap(), format!("<a href=\"https://e.example\" title=\"by Alice :cat:\">x</a> {}", image("cat")));
-        // A token someone typed names none, or one that was there anyway.
-        assert_eq!(render("\u{E000}7\u{E001} \u{E000}\u{E000}1 :cat:", &[], &["cat"]).html.unwrap(), format!("\u{E000}7\u{E001} \u{E000}\u{E000}1 {}", image("cat")));
+    fn a_links_name_and_code_stay_as_typed() {
+        let mention = format!("nostr:{NPUB}");
+        let (body, html) = said(&format!("[{mention} :cat:](https://e.example/{mention}) `{mention}` {mention}:cat:"));
+        assert_eq!(body, format!("[{mention} :cat:](https://e.example/{mention}) `{mention}` Alice:cat:"));
+        assert_eq!(html, format!("<a href=\"https://e.example/{mention}\">{mention} :cat:</a> <code>{mention}</code> {ALICE}{}", image("cat")));
+        assert_eq!(render(&format!("https://njump.me/{mention} `{mention}`"), &[], &[]).mentioned, [""; 0]);
+        // An address with a space in it makes no link.
+        assert_eq!(said("[x](<https://e.example/a :cat:>)").1, format!("[x](&lt;https://e.example/a {}&gt;)", image("cat")));
+        // Characters that stand for something nowhere but in the reader.
+        assert_eq!(said("\u{E000}1\u{E001}||a||").1, format!("\u{E000}1\u{E001}{}", hidden("a")));
     }
 
     #[test]
     fn a_spoiler_is_hidden_and_the_body_doesnt_tell() {
-        let said = |text: &str| {
-            let said = render(text, &[], &["cat"]);
-            (said.body, said.html.unwrap_or_default())
-        };
-        let hidden = |html: &str| format!("<span data-mx-spoiler>{html}</span>");
-        assert_eq!(said("it was ||**him** :cat:\nall along||!"), ("it was [Spoiler]!".into(), format!("it was {}!", hidden(&format!("<strong>him</strong> {}<br />\nall along", image("cat"))))));
-        assert_eq!(said("||a|| b ||https://x.example/c||"), ("[Spoiler] b [Spoiler]".into(), format!("{} b {}", hidden("a"), hidden("https://x.example/c"))));
-        assert_eq!(said("- ||a||\n- b").1, format!("<ul>\n<li>{}</li>\n<li>b</li>\n</ul>", hidden("a")));
-        // Half of one hides nothing, and neither do two in different blocks or styles.
-        for open in ["a || b", "`||a||` ||", "|||a|||"] {
-            assert_eq!(said(open).0, open);
-            assert!(!said(open).1.contains("spoiler"), "{open}");
+        assert_eq!(said("it was ||**him** :cat:\nall along||!"), ("it was [Spoiler]!".into(), format!("it was {}!", hidden(&format!("<strong>him</strong> {}<br />all along", image("cat"))))));
+        for (text, body, html) in [
+            ("||a|| b ||https://x.example/c||", "[Spoiler] b [Spoiler]", format!("{} b {}", hidden("a"), hidden("https://x.example/c"))),
+            ("- ||a||\n- b", "- [Spoiler]\n- b", format!("<ul><li>{}</li><li>b</li></ul>", hidden("a"))),
+            ("|||a|||", "[Spoiler]", hidden("|a|")),
+            ("||a|||", "[Spoiler]", hidden("a|")),
+            ("||a\n\nb||", "[Spoiler]", hidden("a<br /><br />b")),
+            ("||a **b|| c**", "[Spoiler] c**", format!("{} c**", hidden("a **b"))),
+            ("||_a_||", "[Spoiler]", hidden("<em>a</em>")),
+            ("||a||_b_", "[Spoiler]_b_", format!("{}<em>b</em>", hidden("a"))),
+            ("**||a||**", "**[Spoiler]**", format!("<strong>{}</strong>", hidden("a"))),
+            ("```js\n||a||", "```js\n[Spoiler]", format!("```js<br />{}", hidden("a"))),
+            // None of these is one on Armada.
+            ("a || b", "a || b", String::new()),
+            ("`||a||` ||", "`||a||` ||", "<code>||a||</code> ||".into()),
+            ("\\||a||", "\\||a||", "||a||".into()),
+            ("| a || b |\n|-|-|", "| a || b |\n|-|-|", String::new()),
+            ("# ||a\nb||", "# ||a\nb||", "<h1>||a</h1><p>b||</p>".into()),
+            ("- a || b\n\nc || d", "- a || b\n\nc || d", "<ul><li>a || b</li></ul><p>c || d</p>".into()),
+            // Nor does it show a cell past the last of the header's.
+            ("|a|\n|-|\n|b| \\|\\|c\\|\\| |", "|a|\n|-|\n|b| \\[Spoiler] |", "<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>b</td></tr></tbody></table>".into()),
+        ] {
+            assert_eq!(said(text), (body.to_owned(), html), "{text:?}");
         }
-        assert_eq!(said("||a\n\nb||"), ("||a\n\nb||".into(), "<p>||a</p>\n<p>b||</p>".into()));
-        assert_eq!(said("||a **b|| c**").1, "||a <strong>b|| c</strong>");
-        assert_eq!(said("||a __b|| c__").1, "||a <u>b|| c</u>");
+    }
+
+    #[test]
+    fn a_spoiler_around_blocks_is_one_in_each_line() {
+        for (text, body, html) in [
+            ("a ||b\n- c|| d", "a [Spoiler] d", format!("<p>a {}</p><ul><li>{} d</li></ul>", hidden("b"), hidden("c"))),
+            ("||\n# a\n> - **b**\n||\nc", "[Spoiler]\nc", format!("<h1>{}</h1><blockquote><ul><li>{}</li></ul></blockquote><p>c</p>", hidden("a"), hidden("<strong>b</strong>"))),
+            ("||```js\na\n\n  b\n```|| c", "[Spoiler] c", format!("{}<br /> c", hidden("<code>a</code><br /><code>  b</code>"))),
+            ("||\n|a|b|\n|-|-|\n|c||\n||", "[Spoiler]", format!("<table><thead><tr><th>{}</th><th>{}</th></tr></thead><tbody><tr><td>{}</td><td></td></tr></tbody></table>", hidden("a"), hidden("b"), hidden("c"))),
+            ("**a ||b** :cat:|| c", "**a [Spoiler] c", format!("**a {} c", hidden(&format!("b** {}", image("cat"))))),
+            ("||a\n> ||b||\n\nc||", "[Spoiler]", format!("<p>{}</p><blockquote><p>{}</p></blockquote><p>{}</p>", hidden("a"), hidden("b"), hidden("c"))),
+            // A magnet link that is a card or not, which pairs the marks one way or the other.
+            ("||a magnet:?xt=a*|| *||b|| c", "[Spoiler] c", format!("{} c", hidden("a magnet:?xt=a* *b"))),
+            ("- ||a|| magnet:?xt=a* *b\n- ||c|| d", "- [Spoiler] d", format!("<ul><li>{}</li><li>{} d</li></ul>", hidden("a magnet:?xt=a* *b"), hidden("c"))),
+        ] {
+            assert_eq!(said(text), (body.to_owned(), html), "{text:?}");
+        }
     }
 
     #[test]
     fn a_link_isnt_styled_from_within() {
-        let html = |text: &str| render(text, &[], &[]).html.unwrap_or_default();
         let main = "https://docs.python.org/3/library/__main__.html";
-        assert_eq!(html(&format!("**see** {main}, x.example/_a_/*b*")), format!("<strong>see</strong> {main}, x.example/_a_/*b*"));
-        assert_eq!(html(&format!("**{main}** and __{main}__")), format!("<strong>{main}</strong> and <u>{main}</u>"));
-        assert_eq!(html(&format!("[docs]({main}) <{main}>")), format!("<a href=\"{main}\">docs</a> <a href=\"{main}\">{main}</a>"));
-        assert_eq!(html(&format!("`{main}` *x*")), format!("<code>{main}</code> <em>x</em>"));
-        // Who a link or code names isn't mentioned.
-        let said = render(&format!("https://njump.me/nostr:{NPUB} `nostr:{NPUB}`"), &[], &[]);
-        assert_eq!((said.body, said.mentioned.len()), (format!("https://njump.me/nostr:{NPUB} `nostr:{NPUB}`"), 0));
+        assert_eq!(said(&format!("**see** {main}, x.co/_a_/*b*")).1, format!("<strong>see</strong> {main}, x.co/_a_/*b*"));
+        assert_eq!(said(&format!("**{main}** and __{main}__")).1, format!("<strong>{main}</strong> and <u>{main}</u>"));
+        assert_eq!(said(&format!("[docs]({main}) <{main}>")).1, format!("<a href=\"{main}\">docs</a> <a href=\"{main}\">{main}</a>"));
+        assert_eq!(said(&format!("`{main}` *x*")).1, format!("<code>{main}</code> <em>x</em>"));
     }
 
     #[test]
     fn an_event_too_large_goes_without_its_html() {
-        let content = render(&":cat: ".repeat(1_000), &[], &["cat"]).message();
-        assert!(fitting(&content, 60_000)["formatted_body"].is_null());
-        assert_eq!(fitting(&content, 60_000)["body"], content["body"]);
+        let content = render(&":cat: ".repeat(1_000), &[], &["cat"]).message("m.text");
         assert_eq!(*fitting(&content, 200_000), content);
-        let edit = json!({ "body": "* x", "format": "f", "formatted_body": "y".repeat(100), "m.new_content": content });
-        let fitted = fitting(&edit, 10_000);
-        assert_eq!((&fitted["m.new_content"]["format"], &fitted["format"]), (&Value::Null, &Value::Null));
-        assert_eq!(fitted["m.new_content"]["m.mentions"], json!({ "user_ids": [] }));
-    }
+        let fitted = fitting(&content, 60_000);
+        assert_eq!((&fitted["formatted_body"], &fitted["format"], &fitted["body"]), (&Value::Null, &Value::Null, &content["body"]));
 
-    #[test]
-    fn matrix_pills_become_mentions() {
-        let pk = PublicKey::from_bech32(NPUB).unwrap();
-        let resolve = |m: &str| (m == "@bob:hs").then_some(pk);
-        let html = "<mx-reply><blockquote>old</blockquote></mx-reply>hey <a href=\"https://matrix.to/#/@bob:hs\">Bob</a> <em>yes</em>";
-        let (text, mentioned) = matrix_to_armada("> old\n\nhey Bob yes", Some(html), true, &resolve);
-        assert_eq!(text, format!("hey nostr:{NPUB} *yes*"));
-        assert_eq!(mentioned, [pk]);
-        assert_eq!(strip_reply_fallback("> <@a:b> old\n> more\n\nnew"), "new");
-    }
-
-    #[test]
-    fn matrix_formatting_reads_right_on_armada() {
-        let said = |html: &str| matrix_to_armada("", Some(html), false, &|_| None).0;
-        for (html, want) in [
-            ("<strong>see</strong> https://x.example/foo_bar_?a=*b*&amp;c=[1]", "**see** https://x.example/foo_bar_?a=*b*&c=[1]"),
-            ("<em>at</em> x.example/_next/a_b", "*at* x.example/_next/a_b"),
-            ("snake_case _x_ *y* @Mod_Team a__b", r"snake_case \_x\_ \*y\* @Mod_Team a\_\_b"),
-            (r"a &lt;b&gt; \&lt;c :toad_hype: &lt;t:1618953600:R&gt; &lt;3 é_b", r"a <b> \\<c :toad_hype: <t:1618953600:R> <3 é\_b"),
-            (r"<code>a_b \_ &lt;c&gt; https://x.example/\_</code>", r"`a_b \_ <c> https://x.example/\_`"),
-            ("<del>gone</del> <s> two </s><u>under</u>", "~~gone~~ ~~two~~ __under__"),
-            ("<span data-mx-spoiler>a <b>b</b></span> <span data-mx-spoiler=\"end\">c</span> <span>d</span>", "||a **b**|| (end) ||c|| d"),
-            ("<a href=\"https://x.example/a_(b)\">a_b <b>[c]</b></a>", "[a_b (c)](<https://x.example/a_(b)>)"),
-            ("<a href=\"https://x.example/a_b\"><code>a_b</code>\n*c*</a>", "[a_b *c*](https://x.example/a_b)"),
-            ("<a href=\"https://x.example/\"><img src=\"mxc://a/b\"></a> <a href=\"mailto:a@x.example\">a</a>", "https://x.example/ [a](mailto:a@x.example)"),
-            ("end\\", r"end\\"),
-            ("\\é", r"\\é"),
-        ] {
-            assert_eq!(said(html), want, "{html}");
+        // An edit says it all twice: first what stands for it elsewhere goes.
+        let edit = json!({ "body": format!("* {}", "é".repeat(5_000)), "format": "f", "formatted_body": "y".repeat(50_000), "m.new_content": content });
+        let (short, new) = (json!(format!("* {}…", "é".repeat(98))), content.to_string().len());
+        for (max, body, says) in [(new + 11_000, &edit["body"], &content), (new + 1_000, &short, &content), (10_000, &short, &*fitted)] {
+            let fits = fitting(&edit, max);
+            assert!(fits.to_string().len() <= max && fits["formatted_body"].is_null(), "{max}");
+            assert!((&fits["body"], &fits["m.new_content"]) == (body, says), "{max}");
         }
+        // What was hidden is missing from the body, which then says so.
+        let long = render("||a|| b", &[], &[]).message("m.text");
+        assert_eq!(fitting(&long, 100)["body"], "[Spoiler, too long to show here] b");
+        let typed = json!({ "body": "[Spoiler]", "formatted_body": "<b>[Spoiler]</b>" });
+        assert_eq!(fitting(&typed, 50)["body"], "[Spoiler]");
     }
 
     #[test]
-    fn html_made_to_be_costly_is_read_as_its_plain_text() {
-        let said = |html: &str| matrix_to_armada("plain", Some(html), false, &|_| None).0;
-        assert_eq!(said(&format!("{}deep{}", "<div>".repeat(90), "</div>".repeat(90))), "deep");
-        for deep in ["<b>a", "<span data-mx-spoiler>a", "<ul><li>", "<blockquote>", "<a href=\"https://x.example\"><object>"] {
-            assert_eq!(said(&deep.repeat(60_000 / deep.len())), "plain", "{deep}");
+    fn a_message_is_sent_however_much_it_names() {
+        let mentioned = (0..1_000).map(|n| format!("@{}:hs", n % 60)).collect();
+        let said = Rendered { body: "\u{1}é".repeat(40_000), html: None, mentioned }.message("m.text");
+        let pinged = said["m.mentions"]["user_ids"].as_array().unwrap();
+        assert_eq!((pinged.len(), &pinged[49]), (PINGS_MAX, &json!("@49:hs")), "each once, the first there are");
+        let edit = json!({ "body": "* a", "m.new_content": said });
+        for content in [&said, &edit] {
+            let fits = fitting(content, 45_000);
+            let body = fits.get("m.new_content").unwrap_or(&fits)["body"].as_str().unwrap();
+            assert!(fits.to_string().len() <= 45_000 && body.ends_with('…'), "{}", fits.to_string().len());
         }
-        // Each paragraph would hold every one of the styles.
-        let styles: String = (0..3_000).map(|i| format!("<b a={i}>")).collect();
-        let started = Instant::now();
-        assert_eq!(said(&format!("<p>{styles}</p>{}", "<p>x</p>".repeat(4_000))), "plain");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(matrix_to_armada("> <@a:hs> old\n\nplain", Some(&"<b>a".repeat(9_000)), true, &|_| None).0, "plain");
     }
 
     #[test]
@@ -685,6 +596,8 @@ mod tests {
         assert!(names_role("(@Mods)", "Mods"));
         assert!(!names_role("@Moderators", "Mod"), "the start of a longer name");
         assert!(!names_role("mail@Mods", "Mods"), "inside a word");
+        assert!(!names_role("`@Mods` and\n```\n@Mods\n```", "Mods"), "in code");
+        assert!(names_role("`@Mods` @Mods", "Mods"));
         assert!(!names_role("@", ""));
     }
 }

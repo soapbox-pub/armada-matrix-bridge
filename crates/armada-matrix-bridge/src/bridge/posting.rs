@@ -212,10 +212,13 @@ impl Community {
         if self.folded.banned.contains(&pk) {
             return Some(PostRefused { reason: "you are banned from the Armada community", channel_wide: false, awaiting: false });
         }
-        if self.members.get(&pk).is_some_and(|m| m.state == concord::guestbook::MemberState::Kick) {
+        let locked = self.folded.restricting_ledger(&channel.id_hex).map(ledger_locked);
+        // Whoever is gone may still delete what they said, except where a deletion is
+        // judged like a post.
+        let judged = kind != kinds::DELETE || locked == Some(true);
+        if judged && self.members.get(&pk).is_some_and(|m| m.state == concord::guestbook::MemberState::Kick) {
             return Some(PostRefused { reason: "an Armada moderator removed you from the community", channel_wide: false, awaiting: false });
         }
-        let locked = self.folded.restricting_ledger(&channel.id_hex).map(ledger_locked);
         // A writer posts at the writer address; the owner and a manager's posts
         // stand at the read address too (CORD-03 §1).
         if rides_writer_address(kind, locked.unwrap_or(false))

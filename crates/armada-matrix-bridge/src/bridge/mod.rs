@@ -6,8 +6,10 @@ pub mod auto_role;
 pub mod commands;
 pub mod community;
 pub mod crypto;
+pub mod emoji;
 pub mod format;
 pub mod ghosts;
+pub mod html;
 pub mod media;
 pub mod portals;
 pub mod posting;
@@ -15,22 +17,26 @@ pub mod to_armada;
 pub mod to_matrix;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use nostr::nips::nip19::ToBech32;
 use nostr::prelude::{Event, Filter, Keys, Kind, PublicKey};
-use relay_pool::{Pool, PoolEvent};
+use relay_pool::{Limits, Pool, PoolEvent, Read};
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, Semaphore, mpsc, oneshot};
 
 use crate::config::{Config, Permission};
 use crate::db::Db;
 use crate::keys::KeyRing;
 use crate::matrix::appservice::Transaction;
+use crate::matrix::client::refused_with;
 use crate::matrix::{As, Client};
-use community::{CommunityHandle, Msg};
+use community::{CommunityHandle, Msg, Opening};
 
 pub const INBOX_SUB: &str = "inbox";
 
@@ -51,43 +57,52 @@ pub struct Bridge {
     typing: tokio::sync::Mutex<HashMap<String, HashSet<String>>>,
     pub crypto: Option<crate::matrix::e2ee::Crypto>,
     encrypted_rooms: RwLock<HashSet<String>>,
-    /// What the bridge has copied into the media repository → its mxc: a
-    /// decrypted image by its `ox`, one served in the clear by its URL.
-    pub copies: std::sync::Mutex<lru::LruCache<String, String>>,
-    /// When an emoji's image was last asked for, kept while there is no copy.
-    pub emoji_tried: std::sync::Mutex<lru::LruCache<String, std::time::Instant>>,
+    /// What couldn't be decrypted, and since when it waits for its key.
+    undecrypted: Mutex<Vec<(Instant, Value)>>,
+    /// The keys it lacks that someone was told of.
+    keys_missed: Mutex<lru::LruCache<String, ()>>,
+    /// Matrix users' profiles, and when they were asked for.
+    profiles: Mutex<lru::LruCache<String, (Instant, Option<Value>)>>,
+    /// The members' pictures copied into the media repository, by their `ox`.
+    pub pictures: Mutex<lru::LruCache<String, String>>,
+    /// When a custom emoji there is no copy of was last asked for.
+    pub emoji_tried: Mutex<lru::LruCache<String, Instant>>,
 }
+
+fn cache<T>(entries: usize) -> Mutex<lru::LruCache<String, T>> {
+    Mutex::new(lru::LruCache::new(NonZeroUsize::new(entries).expect("nonzero")))
+}
+
+pub fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Communities that load at the same time.
+const LOADING_AT_ONCE: usize = 8;
+
+/// How long a Matrix user's profile is taken to be as it was. A change comes as an event
+/// in the rooms they are in, and is seen at once.
+const PROFILE_FOR: Duration = Duration::from_secs(300);
+
+/// How long an event waits for the key to it, which may come after it, and how many do.
+const KEY_WAIT: Duration = Duration::from_secs(300);
+const UNDECRYPTED_MAX: usize = 200;
 
 /// What an event's content may weigh: a homeserver refuses an event over 64 KiB,
 /// what it adds itself included, and encryption makes one a third larger.
 const CONTENT_MAX: usize = 60_000;
 const CONTENT_MAX_ENCRYPTED: usize = 45_000;
 
-/// Every event a filter matches, paged backwards by `until`: relays answer a
-/// bare filter with their newest few hundred events and an EOSE that doesn't
-/// say they stopped short. Steps past a second holding more than a page.
-pub async fn query_all(pool: &Pool, relays: &[String], filter: Filter) -> Vec<Event> {
-    /// A backstop against a relay that ignores `until`.
-    const MAX_PAGES: usize = 200;
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    let mut until: Option<nostr::prelude::Timestamp> = None;
-    for _ in 0..MAX_PAGES {
-        let page_filter = match until {
-            Some(t) => filter.clone().until(t),
-            None => filter.clone(),
-        };
-        let page = pool.query(relays, vec![page_filter], Duration::from_secs(10)).await;
-        let Some(oldest) = page.iter().map(|e| e.created_at).min() else { break };
-        let before = out.len();
-        out.extend(page.into_iter().filter(|e| seen.insert(e.id)));
-        let next = if out.len() > before { oldest } else { nostr::prelude::Timestamp::from(oldest.as_secs().saturating_sub(1)) };
-        if until == Some(next) || oldest.as_secs() == 0 {
-            break;
-        }
-        until = Some(next);
-    }
-    out
+/// Every event a filter matches, however many there are ([`Pool::query_all`]).
+pub async fn query_all(pool: &Pool, relays: &[String], filter: Filter) -> Read {
+    pool.query_all(relays, filter, Limits { page: Duration::from_secs(10), grace: None, total: Duration::from_secs(120), bytes: 256 << 20 }).await
+}
+
+/// What `work` comes to, or an error if it panics: a message that can't be handled
+/// mustn't stop all that come after it, nor the bridge, where a start reads it again.
+pub async fn guarded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))).unwrap_or_else(|_| Poll::Ready(Err(anyhow!("panicked"))))).await
 }
 
 pub fn now_ms() -> u64 {
@@ -123,8 +138,11 @@ impl Bridge {
             typing: Default::default(),
             crypto,
             encrypted_rooms: RwLock::default(),
-            copies: std::sync::Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(8192).expect("nonzero"))),
-            emoji_tried: std::sync::Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(1024).expect("nonzero"))),
+            undecrypted: Mutex::default(),
+            keys_missed: cache(1024),
+            profiles: cache(1024),
+            pictures: cache(8192),
+            emoji_tried: cache(1024),
         })
     }
 
@@ -205,24 +223,18 @@ impl Bridge {
     }
 
     /// Send an event as a bridge-owned user, encrypting it if the room is.
-    /// Reactions stay in the clear, as clients send them.
-    pub async fn send(&self, sender: &str, room: &str, event_type: &str, content: &Value, ts_ms: Option<u64>) -> Result<String> {
+    /// Reactions stay in the clear, as clients send them. For `ts_ms` and `name` see
+    /// [`Client::send`].
+    pub async fn send(&self, sender: &str, room: &str, event_type: &str, content: &Value, ts_ms: Option<u64>, name: Option<&str>) -> Result<String> {
         let who = As::user(sender);
         if event_type != "m.reaction"
             && let Some(crypto) = &self.crypto
             && self.is_encrypted(room).await
         {
             let encrypted = crypto.encrypt(sender, room, event_type, &format::fitting(content, CONTENT_MAX_ENCRYPTED)).await?;
-            return match ts_ms {
-                Some(ts) => self.mx.send_ts(who, room, "m.room.encrypted", &encrypted, ts).await,
-                None => self.mx.send(who, room, "m.room.encrypted", &encrypted).await,
-            };
+            return self.mx.send(who, room, "m.room.encrypted", &encrypted, ts_ms, name).await;
         }
-        let content = format::fitting(content, CONTENT_MAX);
-        match ts_ms {
-            Some(ts) => self.mx.send_ts(who, room, event_type, &content, ts).await,
-            None => self.mx.send(who, room, event_type, &content).await,
-        }
+        self.mx.send(who, room, event_type, &format::fitting(content, CONTENT_MAX), ts_ms, name).await
     }
 
     /// Upload media for a room: encrypted rooms get an `EncryptedFile` (`file`),
@@ -239,10 +251,41 @@ impl Bridge {
 
     /// Send a notice as the bot.
     pub async fn notice(&self, room: &str, text: &str) {
-        let content = format::armada_to_matrix(text, &[], &HashMap::new(), &HashMap::new()).content("m.notice");
-        if let Err(e) = self.send(&self.bot_mxid, room, "m.room.message", &content, None).await {
+        self.say(room, text, None).await;
+    }
+
+    /// Send a notice as the bot, in reply to an event.
+    pub async fn answer(&self, room: &str, event_id: &str, text: &str) {
+        self.say(room, text, Some(event_id)).await;
+    }
+
+    async fn say(&self, room: &str, text: &str, reply_to: Option<&str>) {
+        let mut content = format::armada_to_matrix(text, &[], false, &HashMap::new(), &HashMap::new()).content("m.notice");
+        if let Some(event_id) = reply_to {
+            content["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": event_id } });
+        }
+        if let Err(e) = self.send(&self.bot_mxid, room, "m.room.message", &content, None, None).await {
             tracing::warn!(%room, error = %e, "failed to send notice");
         }
+    }
+
+    /// A Matrix user's profile, as it was within the last minutes, or none if it couldn't
+    /// be read then: a server that doesn't answer is waited for by one message only.
+    pub async fn profile(&self, mxid: &str) -> Option<Value> {
+        let known = lock(&self.profiles).get(mxid).filter(|(at, _)| at.elapsed() < PROFILE_FOR).map(|(_, profile)| profile.clone());
+        if let Some(profile) = known {
+            return profile;
+        }
+        let profile = match self.mx.profile(mxid).await {
+            Ok(profile) => Some(profile),
+            Err(e) if refused_with(&e, "M_NOT_FOUND") => Some(json!({})),
+            Err(e) => {
+                tracing::debug!(%mxid, error = %format!("{e:#}"), "couldn't read a profile");
+                None
+            }
+        };
+        lock(&self.profiles).put(mxid.to_owned(), (Instant::now(), profile.clone()));
+        profile
     }
 
     /// The bridge's relays for global things (profiles, its inbox).
@@ -252,7 +295,8 @@ impl Bridge {
 
     // ── Startup ─────────────────────────────────────────────────────────────
 
-    pub async fn start(self: &Arc<Self>) -> Result<()> {
+    /// Set the bot up, and open every community's mailbox. They are yet to [load](Self::load).
+    pub async fn start(self: &Arc<Self>) -> Result<Vec<Opening>> {
         self.mx.register(&self.config.appservice.bot_localpart).await?;
         if let Err(e) = self.mx.set_displayname(&self.bot_mxid, &self.config.appservice.bot_displayname).await {
             tracing::warn!(error = %e, "could not set the bot's display name");
@@ -262,7 +306,9 @@ impl Bridge {
         {
             tracing::warn!(error = %e, "could not set the bot's avatar");
         }
-        self.publish_bot_identity().await;
+        // Relays may take a while, and nothing here waits on it.
+        let this = self.clone();
+        tokio::spawn(async move { this.publish_bot_identity().await });
 
         // The inbox: Direct Invites addressed to the bridge.
         let inbox = Filter::new().kind(Kind::Custom(concord::kinds::WRAP)).pubkey(self.bot.public_key()).custom_tag(
@@ -278,6 +324,7 @@ impl Bridge {
         if let Some(crypto) = &self.crypto {
             crypto.machine(&self.bot_mxid).await.context("setting up the bot's encryption device")?;
         }
+        let mut opened = vec![];
         for row in self.db.communities().await? {
             if row.status == "revoked" {
                 continue;
@@ -290,9 +337,42 @@ impl Bridge {
                 }
             };
             let mine: Vec<_> = portals.iter().filter(|p| p.community_id == row.community_id).cloned().collect();
-            community::spawn(self.clone(), row, membership, mine).await;
+            opened.push(community::open(self.clone(), row, membership, mine).await);
         }
-        Ok(())
+        Ok(opened)
+    }
+
+    /// Load communities side by side, each to run once it has.
+    pub fn load(opened: Vec<Opening>) {
+        let slots = Arc::new(Semaphore::new(LOADING_AT_ONCE));
+        for community in opened {
+            let slots = slots.clone();
+            tokio::spawn(async move {
+                let _slot = slots.acquire_owned().await;
+                let id = community.id().to_owned();
+                let started = async {
+                    community.start().await;
+                    Ok(())
+                };
+                if let Err(e) = guarded(started).await {
+                    tracing::error!(community = %id, error = %e, "cannot start a community");
+                }
+            });
+        }
+    }
+
+    /// Have every community finish what it was handed, and stop.
+    pub async fn stop(&self) {
+        let mut stopping = vec![];
+        for handle in self.handles().await {
+            let (tx, rx) = oneshot::channel();
+            if handle.tx.send(Msg::Stop(tx)).is_ok() {
+                stopping.push(rx);
+            }
+        }
+        for stopped in stopping {
+            let _ = stopped.await;
+        }
     }
 
     /// The bot's kind 0 (`bot: true`), its DM relays (10050) so Direct Invites can
@@ -411,19 +491,80 @@ impl Bridge {
         let _ = self.db.unmark_direct_invite(&event.id.to_hex()).await;
     }
 
-    pub async fn run_matrix(self: Arc<Self>, mut rx: mpsc::Receiver<Transaction>) {
-        while let Some(txn) = rx.recv().await {
+    /// Take what the homeserver sends until told to `stop`, and then what it had handed
+    /// over.
+    pub async fn run_matrix(self: Arc<Self>, mut rx: mpsc::Receiver<Transaction>, mut stop: oneshot::Receiver<()>) {
+        let mut stopping = false;
+        loop {
+            let txn = tokio::select! {
+                txn = rx.recv() => txn,
+                _ = &mut stop, if !stopping => {
+                    stopping = true;
+                    rx.close();
+                    continue;
+                }
+            };
+            let Some(txn) = txn else { return };
             if let Some(crypto) = &self.crypto {
-                crypto.receive(&txn).await;
+                let received = async {
+                    crypto.receive(&txn).await;
+                    Ok(())
+                };
+                if let Err(e) = guarded(received).await {
+                    tracing::warn!(error = %format!("{e:#}"), "failed to take a transaction's keys");
+                }
+            }
+            // Its keys may be for what came before.
+            if !txn.to_device.is_empty() {
+                self.retry_undecrypted().await;
             }
             for event in txn.events {
-                if let Err(e) = self.matrix_event(event).await {
-                    tracing::warn!(error = %e, "failed to handle a Matrix event");
+                if let Err(e) = guarded(self.matrix_event(event)).await {
+                    tracing::warn!(error = %format!("{e:#}"), "failed to handle a Matrix event");
                 }
             }
             for edu in txn.ephemeral {
                 self.matrix_ephemeral(edu).await;
             }
+        }
+    }
+
+    /// Try again what couldn't be decrypted. Who sent what still can't be after a while is
+    /// told.
+    async fn retry_undecrypted(self: &Arc<Self>) {
+        let Some(crypto) = &self.crypto else { return };
+        let waiting = lock(&self.undecrypted).clone();
+        for (since, event) in waiting {
+            let decrypted = guarded(crypto.decrypt(&self.bot_mxid, &event)).await;
+            if decrypted.is_err() && since.elapsed() < KEY_WAIT {
+                continue;
+            }
+            // One redacted meanwhile isn't there any more.
+            let is_there = {
+                let mut waiting = lock(&self.undecrypted);
+                let at = waiting.iter().position(|(_, other)| other["event_id"] == event["event_id"]);
+                at.map(|at| waiting.remove(at)).is_some()
+            };
+            match decrypted {
+                _ if !is_there => {}
+                Ok(event) => {
+                    if let Err(e) = guarded(self.matrix_event(event)).await {
+                        tracing::warn!(error = %format!("{e:#}"), "failed to handle a Matrix event");
+                    }
+                }
+                Err(_) => self.tell_undecrypted(&event).await,
+            }
+        }
+    }
+
+    /// Tell who sent an event that it can't be decrypted, once for each key.
+    async fn tell_undecrypted(&self, event: &Value) {
+        let (room, sender) = (event["room_id"].as_str().unwrap_or_default(), event["sender"].as_str().unwrap_or_default());
+        let key = event["content"]["session_id"].as_str().unwrap_or_default();
+        let told = lock(&self.keys_missed).put(key.to_owned(), ()).is_some();
+        if !told && self.permission(sender) >= Permission::User && self.community_of_room(room).await.is_some() {
+            let why = "I can't decrypt this, nor what else your app encrypts with the same key, so it stays on Matrix only.";
+            self.answer(room, event["event_id"].as_str().unwrap_or_default(), &format!("{sender}: {why}")).await;
         }
     }
 
@@ -438,13 +579,32 @@ impl Bridge {
                 if let Some(crypto) = &self.crypto {
                     crypto.invalidate_members(&room).await;
                 }
+                let who = event["state_key"].as_str().unwrap_or_default();
+                lock(&self.profiles).pop(who);
+                // One that a moderator removed has to be invited again before it next speaks.
+                if self.ghost_pubkey(who).is_some() && matches!(event["content"]["membership"].as_str(), Some("leave" | "ban")) {
+                    self.db.set_room_member(&room, who, false).await?;
+                }
+            }
+            // What still waits for its key is not to be posted once that comes.
+            "m.room.redaction" => {
+                let gone = to_armada::redacts(&event);
+                lock(&self.undecrypted).retain(|(_, waiting)| waiting["room_id"] != room.as_str() || waiting["event_id"].as_str() != gone);
             }
             "m.room.encrypted" if !self.in_namespace(event["sender"].as_str().unwrap_or_default()) => {
                 if let Some(crypto) = &self.crypto {
                     match crypto.decrypt(&self.bot_mxid, &event).await {
                         Ok(decrypted) => event = decrypted,
                         Err(e) => {
-                            tracing::warn!(%room, error = %e, "could not decrypt an event");
+                            tracing::warn!(%room, error = %e, "could not decrypt an event yet");
+                            let given_up = {
+                                let mut waiting = lock(&self.undecrypted);
+                                waiting.push((Instant::now(), event));
+                                (waiting.len() > UNDECRYPTED_MAX).then(|| waiting.remove(0).1)
+                            };
+                            if let Some(event) = given_up {
+                                self.tell_undecrypted(&event).await;
+                            }
                             return Ok(());
                         }
                     }
@@ -455,40 +615,30 @@ impl Bridge {
         let sender = event["sender"].as_str().unwrap_or_default().to_owned();
         let kind = event["type"].as_str().unwrap_or_default();
 
-        // Invites to the bot: accept from anyone allowed to use the bridge.
-        if kind == "m.room.member" && event["state_key"].as_str() == Some(self.bot_mxid.as_str()) && event["content"]["membership"] == "invite" {
-            if self.permission(&sender) >= Permission::User {
-                if is_space(&event) {
-                    self.refuse_space(&room, &sender).await;
+        if kind == "m.room.member" && event["state_key"].as_str() == Some(self.bot_mxid.as_str()) {
+            match event["content"]["membership"].as_str() {
+                // Joining a room on another server can take minutes.
+                Some("invite") => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = guarded(this.invited(&room, &sender, &event)).await {
+                            tracing::warn!(%room, error = %format!("{e:#}"), "couldn't take an invite");
+                        }
+                    });
                     return Ok(());
                 }
-                self.mx.join(&self.bot_mxid, &room).await?;
-                // The invite didn't carry the room's type; now we can read it.
-                if self.mx.get_state(As::BOT, &room, "m.room.create", "").await.ok().flatten().is_some_and(|c| c["type"] == "m.space") {
-                    self.refuse_space(&room, &sender).await;
-                    return Ok(());
+                // Removed from a linked room: unlink it.
+                Some("leave" | "ban") => {
+                    if let Some(cid) = self.community_of_room(&room).await
+                        && let Some(handle) = self.handle(&cid).await
+                    {
+                        let (nobody, _) = oneshot::channel();
+                        let _ = handle.tx.send(Msg::Command(community::Command::Unlink { room, by: sender }, nobody));
+                        return Ok(());
+                    }
                 }
-                if self.mx.get_state(As::BOT, &room, "m.room.encryption", "").await.ok().flatten().is_some() {
-                    self.mark_encrypted(&room).await;
-                }
-                let direct = event["content"]["is_direct"].as_bool() == Some(true);
-                if direct || self.community_of_room(&room).await.is_none() {
-                    self.db.set_management_room(&room, &sender, direct).await?;
-                    self.notice(&room, &if direct { commands::welcome(self) } else { commands::room_welcome(self) }).await;
-                }
-            } else {
-                let _ = self.mx.leave(&self.bot_mxid, &room).await;
+                _ => {}
             }
-            return Ok(());
-        }
-        // Removed from a linked room: unlink it.
-        if kind == "m.room.member"
-            && event["state_key"].as_str() == Some(self.bot_mxid.as_str())
-            && matches!(event["content"]["membership"].as_str(), Some("leave" | "ban"))
-            && let Some(cid) = self.community_of_room(&room).await
-        {
-            self.ask(&cid, |tx| Msg::Command(community::Command::Unlink { room, by: sender }, tx)).await;
-            return Ok(());
         }
         if self.in_namespace(&sender) {
             return Ok(());
@@ -516,6 +666,33 @@ impl Bridge {
         {
             let this = self.clone();
             tokio::spawn(async move { commands::management(this, room, sender, body).await });
+        }
+        Ok(())
+    }
+
+    /// The bot was invited to a room: accept from anyone allowed to use the bridge.
+    async fn invited(&self, room: &str, inviter: &str, invite: &Value) -> Result<()> {
+        if self.permission(inviter) < Permission::User {
+            let _ = self.mx.leave(&self.bot_mxid, room).await;
+            return Ok(());
+        }
+        if is_space(invite) {
+            self.refuse_space(room, inviter).await;
+            return Ok(());
+        }
+        self.mx.join(&self.bot_mxid, room).await?;
+        // The invite didn't carry the room's type; now we can read it.
+        if self.mx.get_state(As::BOT, room, "m.room.create", "").await.ok().flatten().is_some_and(|c| c["type"] == "m.space") {
+            self.refuse_space(room, inviter).await;
+            return Ok(());
+        }
+        if self.mx.get_state(As::BOT, room, "m.room.encryption", "").await.ok().flatten().is_some() {
+            self.mark_encrypted(room).await;
+        }
+        let direct = invite["content"]["is_direct"].as_bool() == Some(true);
+        if direct || self.community_of_room(room).await.is_none() {
+            self.db.set_management_room(room, inviter, direct).await?;
+            self.notice(room, &if direct { commands::welcome(self) } else { commands::room_welcome(self) }).await;
         }
         Ok(())
     }
@@ -567,14 +744,28 @@ impl Bridge {
         }
     }
 
-    /// Periodic maintenance: ask every community to tick (expiry, profile refresh).
+    /// Periodic maintenance: ask every community to tick (profile refresh, retries).
     pub async fn run_ticks(self: Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
+            self.retry_undecrypted().await;
             commands::expire_pending(&self).await;
             for handle in self.handles().await {
                 let _ = handle.tx.send(Msg::Tick);
+            }
+        }
+    }
+
+    /// Redact what ran out on Armada (CORD-08) or couldn't be when it was to go, whether or
+    /// not its community is still bridged.
+    pub async fn run_expiry(self: Arc<Self>) {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if let Err(e) = guarded(to_matrix::redact_due(&self, None)).await {
+                tracing::warn!(error = %format!("{e:#}"), "couldn't take what is due off Matrix");
             }
         }
     }
@@ -585,4 +776,24 @@ fn is_space(invite: &Value) -> bool {
     invite["unsigned"]["invite_room_state"]
         .as_array()
         .is_some_and(|state| state.iter().any(|e| e["type"] == "m.room.create" && e["content"]["type"] == "m.space"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn work_that_panics_is_an_error_and_what_it_had_is_still_there() {
+        let mut had = vec![];
+        for n in 0..3 {
+            let work = async {
+                tokio::task::yield_now().await;
+                had.push(n);
+                assert_ne!(n, 1, "expected in this test");
+                Ok(n)
+            };
+            assert_eq!(guarded(work).await.ok(), (n != 1).then_some(n));
+        }
+        assert_eq!(had, [0, 1, 2]);
+    }
 }

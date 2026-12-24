@@ -4,6 +4,7 @@
 //! it. In linked mode the rooms belong to their Matrix owners: the bot only
 //! links and unlinks them, and changes none of their settings.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -37,8 +38,8 @@ fn power_levels(c: &Community) -> Value {
 
 async fn space_avatar(c: &Community) -> Option<String> {
     let icon = c.folded.metadata.as_ref()?.icon.as_ref()?;
-    let (blob, _) = super::media::fetch(&icon.url, 5 * 1024 * 1024).await.ok()?;
-    let plain = concord::media::decrypt_pointer(&blob, &icon.key, &icon.nonce)?;
+    let blob = crate::net::safe_fetch(&icon.url, 5 * 1024 * 1024, crate::net::DEFAULT_TIMEOUT).await.ok()?;
+    let plain = concord::media::decrypt_pointer(&blob.body, &icon.key, &icon.nonce)?;
     if !concord::media::sha256_hex(&plain).eq_ignore_ascii_case(&icon.hash) {
         return None;
     }
@@ -132,7 +133,8 @@ fn room_topic(c: &Community, ch: &ChannelView) -> String {
     topic
 }
 
-async fn create_portal(c: &mut Community, space: &str, ch: &ChannelView, order: &str) -> Result<PortalRow> {
+/// Make a Channel's room. Its place in the space is yet to be set.
+async fn create_portal(c: &mut Community, space: &str, ch: &ChannelView) -> Result<PortalRow> {
     let server = c.b.config.homeserver.server_name.clone();
     let encrypted = c.b.config.encryption.enabled && c.b.config.encryption.default;
     let mut initial_state = vec![
@@ -160,8 +162,10 @@ async fn create_portal(c: &mut Community, space: &str, ch: &ChannelView, order: 
             }),
         )
         .await?;
-    c.b.mx.set_state(As::BOT, space, "m.space.child", &room, &json!({ "via": [c.b.config.homeserver.server_name], "order": order })).await?;
+    // Recorded before anything else can fail, or the next try would make another.
     c.b.db.insert_portal(&c.id, &ch.id_hex, &room, encrypted, &ch.name).await?;
+    let portal = PortalRow { community_id: c.id.clone(), channel_id: ch.id_hex.clone(), room_id: room.clone(), enabled: true, encrypted, name: ch.name.clone() };
+    c.portals.insert(ch.id_hex.clone(), portal.clone());
     if encrypted {
         c.b.mark_encrypted(&room).await;
     }
@@ -170,7 +174,7 @@ async fn create_portal(c: &mut Community, space: &str, ch: &ChannelView, order: 
     if c.requested_by.starts_with('@') {
         let _ = c.b.mx.invite(As::BOT, &room, &c.requested_by).await;
     }
-    Ok(PortalRow { community_id: c.id.clone(), channel_id: ch.id_hex.clone(), room_id: room, enabled: true, encrypted, name: ch.name.clone() })
+    Ok(portal)
 }
 
 /// Bring the space and portals in line with the folded Control Plane.
@@ -178,6 +182,19 @@ pub async fn reconcile(c: &mut Community) -> Result<()> {
     if c.linked {
         return reconcile_linked(c).await;
     }
+    let before: HashSet<String> = c.portals.keys().cloned().collect();
+    let done = reconcile_space(c).await;
+    // Even if not every room could be made, those that were get their history.
+    let created: Vec<String> = c.portals.keys().filter(|id| !before.contains(*id)).cloned().collect();
+    for channel in created {
+        if let Err(e) = super::to_matrix::backfill(c, &channel).await {
+            tracing::warn!(community = %c.id, %channel, error = %e, "backfill failed");
+        }
+    }
+    done
+}
+
+async fn reconcile_space(c: &mut Community) -> Result<()> {
     let space = ensure_space(c).await?;
 
     let meta_key = format!("space-meta:{}:{}", c.name(), c.folded.metadata.as_ref().and_then(|m| m.description.clone()).unwrap_or_default());
@@ -189,48 +206,62 @@ pub async fn reconcile(c: &mut Community) -> Result<()> {
     }
 
     let channels = space_channels(&c.folded, &c.channels);
-    let mut created = vec![];
+    // What keeps one room from being made or placed likely keeps the next from it too, but
+    // is no reason to go on bridging one that no longer is to be.
+    let (mut making, mut placing) = (true, true);
+    let mut failed = Ok(());
     for (index, ch) in channels.iter().enumerate() {
         let enabled = c.channel_enabled(ch);
+        let p = match c.portals.get(&ch.id_hex).cloned() {
+            Some(p) => p,
+            None if enabled && making => match create_portal(c, &space, ch).await {
+                Ok(p) => p,
+                Err(e) => {
+                    making = false;
+                    failed = Err(e.context(format!("creating a room for #{}", ch.name)));
+                    continue;
+                }
+            },
+            None => continue,
+        };
+        // New, or reordered or moved between Categories on Armada.
         let order = child_order(index);
-        match c.portals.get(&ch.id_hex).cloned() {
-            None if enabled => {
-                let portal = create_portal(c, &space, ch, &order).await.with_context(|| format!("creating a room for #{}", ch.name))?;
-                c.seen.put(format!("order:{}:{order}", portal.room_id), ());
-                c.portals.insert(ch.id_hex.clone(), portal);
-                created.push(ch.id_hex.clone());
-            }
-            None => {}
-            Some(p) => {
-                // Channels reordered or moved between Categories on Armada.
-                if p.enabled && c.seen.put(format!("order:{}:{order}", p.room_id), ()).is_none() {
-                    let child = json!({ "via": [c.b.config.homeserver.server_name], "order": order });
-                    c.b.mx.set_state(As::BOT, &space, "m.space.child", &p.room_id, &child).await?;
-                }
-                if p.name != ch.name {
-                    c.b.mx.set_state(As::BOT, &p.room_id, "m.room.name", "", &json!({ "name": ch.name })).await?;
-                    c.b.mx.set_state(As::BOT, &p.room_id, "m.room.topic", "", &json!({ "topic": room_topic(c, ch) })).await?;
-                }
-                if p.enabled != enabled {
-                    let note = match (enabled, c.settings.contains_key(&ch.id_hex)) {
-                        (true, _) => "An Armada admin included this channel; messages are bridged again.",
-                        (false, true) => "An Armada admin excluded this channel; messages are no longer bridged.",
-                        (false, false) => "Only some roles can see this channel on Armada now, so it's no longer bridged. An Armada admin can run `/bridge include` in it to bridge it anyway.",
-                    };
-                    c.b.notice(&p.room_id, note).await;
-                }
-                if p.name != ch.name || p.enabled != enabled {
-                    c.b.db.update_portal(&p.room_id, enabled, &ch.name).await?;
-                    let entry = c.portals.get_mut(&ch.id_hex).unwrap();
-                    entry.name = ch.name.clone();
-                    entry.enabled = enabled;
+        let placed = format!("{}{order}", placed_as(&p.room_id));
+        if p.enabled && placing && !c.seen.contains(&placed) {
+            let child = json!({ "via": [c.b.config.homeserver.server_name], "order": order });
+            match c.b.mx.set_state(As::BOT, &space, "m.space.child", &p.room_id, &child).await {
+                Ok(_) => drop(c.seen.put(placed, ())),
+                Err(e) => {
+                    placing = false;
+                    failed = Err(e.context(format!("placing the room of #{} in the space", ch.name)));
                 }
             }
+        }
+        let mut name = ch.name.clone();
+        if p.name != name
+            && let Err(e) = rename(c, &p.room_id, ch).await
+        {
+            failed = Err(e.context(format!("renaming the room of #{name}")));
+            name.clone_from(&p.name);
+        }
+        if p.enabled != enabled {
+            let note = match (enabled, c.settings.contains_key(&ch.id_hex)) {
+                (true, _) => "An Armada admin included this channel; messages are bridged again.",
+                (false, true) => "An Armada admin excluded this channel; messages are no longer bridged.",
+                (false, false) => "Only some roles can see this channel on Armada now, so it's no longer bridged. An Armada admin can run `/bridge include` in it to bridge it anyway.",
+            };
+            c.b.notice(&p.room_id, note).await;
+        }
+        if p.name != name || p.enabled != enabled {
+            c.b.db.update_portal(&p.room_id, enabled, &name).await?;
+            let entry = c.portals.get_mut(&ch.id_hex).unwrap();
+            entry.name = name;
+            entry.enabled = enabled;
         }
     }
 
     // Channels that vanished (deleted, or a private channel whose key we lost).
-    let live: std::collections::HashSet<&str> = channels.iter().map(|c| c.id_hex.as_str()).collect();
+    let live: HashSet<&str> = channels.iter().map(|c| c.id_hex.as_str()).collect();
     let gone: Vec<PortalRow> = c.portals.values().filter(|p| p.enabled && !live.contains(p.channel_id.as_str())).cloned().collect();
     for p in gone {
         let why = if c.folded.channels.get(&p.channel_id).is_some_and(|f| f.deleted) {
@@ -242,13 +273,23 @@ pub async fn reconcile(c: &mut Community) -> Result<()> {
         c.b.db.update_portal(&p.room_id, false, &p.name).await?;
         c.portals.get_mut(&p.channel_id).unwrap().enabled = false;
         let _ = c.b.mx.set_state(As::BOT, &space, "m.space.child", &p.room_id, &json!({})).await;
-    }
-
-    for channel in created {
-        if let Err(e) = super::to_matrix::backfill(c, &channel).await {
-            tracing::warn!(community = %c.id, %channel, error = %e, "backfill failed");
+        // To be placed again, should it be readable again.
+        let placed: Vec<String> = c.seen.iter().map(|(key, ())| key).filter(|key| key.starts_with(&placed_as(&p.room_id))).cloned().collect();
+        for key in placed {
+            c.seen.pop(&key);
         }
     }
+    failed
+}
+
+/// What `seen` notes a room's place in the space under, before the place itself.
+fn placed_as(room: &str) -> String {
+    format!("order:{room}:")
+}
+
+async fn rename(c: &Community, room: &str, ch: &ChannelView) -> Result<()> {
+    c.b.mx.set_state(As::BOT, room, "m.room.name", "", &json!({ "name": ch.name })).await?;
+    c.b.mx.set_state(As::BOT, room, "m.room.topic", "", &json!({ "topic": room_topic(c, ch) })).await?;
     Ok(())
 }
 

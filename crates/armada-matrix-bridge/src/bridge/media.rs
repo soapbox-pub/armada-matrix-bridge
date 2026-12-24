@@ -2,13 +2,13 @@
 //! them) and the Matrix media repository.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use concord::emoji::{EMOJI_IMAGE_READ_MAX, EMOJI_PER_MESSAGE_MAX, SealedEmoji, read_rumor_emoji, shortcodes};
+use concord::emoji::{EMOJI_IMAGE_READ_MAX, EMOJI_PER_MESSAGE_MAX, SealedEmoji, read_rumor_emoji};
 use concord::guestbook::{self, Picture};
 use concord::media::{self, Imeta};
 use nostr::prelude::{Keys, Kind, Tag, Timestamp, UnsignedEvent};
@@ -16,64 +16,87 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
 use tokio::task::JoinSet;
 
-use super::Bridge;
+use super::{Bridge, lock};
 use crate::matrix::As;
-use crate::net;
+use crate::net::{self, Fetched, Patience};
 
-/// Fetch a URL someone else named, capped at `max` bytes, through the outbound
-/// guard: never from the bridge's own network, at any redirect hop.
-pub async fn fetch(raw: &str, max: u64) -> Result<(Vec<u8>, Option<String>)> {
-    let fetched = net::safe_fetch(raw, max, net::DEFAULT_TIMEOUT).await?;
-    Ok((fetched.body, fetched.mime))
+/// The most an avatar or a custom emoji may weigh.
+const IMAGE_MAX: u64 = 5 * 1024 * 1024;
+
+/// What was fetched as an image and its type, if it is one.
+fn image(fetched: Fetched) -> Result<(Vec<u8>, String)> {
+    let mime = fetched.mime.filter(|mime| mime.starts_with("image/")).context("not an image")?;
+    Ok((fetched.body, mime))
 }
 
-fn lock<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
-    cache.lock().unwrap_or_else(|e| e.into_inner())
+/// Copy a public image into the Matrix media repository, waiting `patience` for it.
+pub async fn rehost_url(b: &Bridge, url: &str, patience: Duration) -> Result<String> {
+    let (image, mime) = image(net::safe_fetch(url, IMAGE_MAX, patience).await?)?;
+    b.mx.upload(As::BOT, image, &mime, None).await
 }
 
-/// Copy a public image (an avatar) into the Matrix media repository.
-pub async fn rehost_url(b: &Bridge, url: &str) -> Result<String> {
-    let (bytes, mime) = fetch(url, 5 * 1024 * 1024).await?;
-    let mime = mime.filter(|m| m.starts_with("image/")).ok_or_else(|| anyhow!("not an image"))?;
-    b.mx.upload(As::BOT, bytes, &mime, None).await
+/// The places an attachment is asked for at.
+const FILE_SOURCES: usize = 3;
+
+/// Download (and decrypt, if client-encrypted) an attachment from the first place that
+/// has it. Returns it with its type.
+pub async fn download_imeta(patience: &mut Patience, imeta: &Imeta, max: u64) -> Result<(Vec<u8>, String)> {
+    if !imeta.can_open() {
+        bail!("it is encrypted in a way that can't be read");
+    }
+    let mut failed = anyhow!("no source");
+    for source in imeta.sources().take(FILE_SOURCES) {
+        match download_from(source, patience, imeta, max).await {
+            Ok(file) => return Ok(file),
+            Err(e) => failed = e.context(source.to_owned()),
+        }
+    }
+    Err(failed)
 }
 
-/// A downloaded Armada attachment, decrypted.
-pub struct Attachment {
-    pub bytes: Vec<u8>,
-    pub mime: String,
-    pub name: String,
-    pub dim: Option<(u32, u32)>,
-    pub duration: Option<f64>,
-    pub alt: Option<String>,
-}
-
-/// Download (and decrypt, if client-encrypted) an `imeta` attachment, checking
-/// the stored hash so a swapped blob fails closed.
-pub async fn download_imeta(b: &Bridge, imeta: &Imeta) -> Result<Attachment> {
-    let (blob, served_mime) = fetch(&imeta.url, b.config.bridge.max_media_bytes).await?;
+/// Checks the stored hash, so that a swapped blob fails closed.
+async fn download_from(source: &str, patience: &mut Patience, imeta: &Imeta, max: u64) -> Result<(Vec<u8>, String)> {
+    let blob = patience.fetch(net::DEFAULT_TIMEOUT, |wait| net::safe_fetch(source, max, wait)).await?;
     if let Some(x) = &imeta.x
-        && !x.eq_ignore_ascii_case(&media::sha256_hex(&blob))
+        && !x.eq_ignore_ascii_case(&media::sha256_hex(&blob.body))
     {
-        bail!("blob hash does not match its imeta");
+        bail!("the blob isn't the one its sender named");
     }
-    let bytes = match &imeta.encryption {
-        Some(key) => media::decrypt(&blob, key).ok_or_else(|| anyhow!("attachment failed to decrypt"))?,
-        None => blob,
-    };
-    if let Some(ox) = &imeta.ox
-        && imeta.encryption.is_some()
-        && !ox.eq_ignore_ascii_case(&media::sha256_hex(&bytes))
-    {
-        bail!("decrypted attachment does not match its hash");
-    }
-    let mime = imeta.mime.clone().or(served_mime.filter(|_| imeta.encryption.is_none())).unwrap_or_else(|| "application/octet-stream".into());
-    // Blossom URLs are hashes; name the file from its type instead.
-    let (kind, ext) = mime.split_once('/').unwrap_or(("file", "bin"));
-    let ext = ext.split(['+', ';']).next().unwrap_or("bin").replace("jpeg", "jpg");
-    let name = format!("{}.{ext}", if kind == "application" { "file" } else { kind });
-    Ok(Attachment { bytes, mime, name, dim: imeta.dim, duration: imeta.duration, alt: imeta.alt.clone() })
+    let served = blob.mime.filter(|_| imeta.encryption.is_none());
+    let mime = mime_type(imeta.mime.as_deref().or(served.as_deref()));
+    Ok((imeta.open(blob.body).context("it doesn't open as what its sender named")?, mime))
 }
+
+/// A file's type as its sender or its server gave it, if that is one.
+pub fn mime_type(given: Option<&str>) -> String {
+    let is_token = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
+    let is_type = |mime: &&str| mime.len() <= 127 && mime.split_once('/').is_some_and(|(kind, of)| is_token(kind) && is_token(of));
+    let mime = given.and_then(|mime| mime.split(';').next()).map(str::trim).filter(is_type);
+    mime.unwrap_or("application/octet-stream").to_owned()
+}
+
+/// What a file is called on the other side: its sender's own name for it, which is no
+/// path there, or else one from its type.
+pub fn file_name(name: Option<&str>, mime: &str) -> String {
+    let name: String = name.unwrap_or_default().chars().filter(|c| !c.is_control()).map(|c| if matches!(c, '/' | '\\') { '_' } else { c }).collect();
+    let name: String = name.trim().trim_start_matches('.').trim().chars().take(200).collect();
+    if !name.is_empty() {
+        return name;
+    }
+    let (kind, of) = mime.split_once('/').unwrap_or(("file", "bin"));
+    let ext = match (kind, of.split('+').next().unwrap_or(of)) {
+        (_, "jpeg") => "jpg",
+        (_, "quicktime") => "mov",
+        (_, "plain") => "txt",
+        (_, "octet-stream") => "bin",
+        ("audio", "mpeg") => "mp3",
+        (_, of) => of,
+    };
+    format!("{}.{ext}", if kind == "application" { "file" } else { kind })
+}
+
+/// How a covered file is named where nothing else covers one, as on Discord.
+pub const COVERED: &str = "SPOILER_";
 
 /// The BUD-01/02 authorization for `verb` (`upload` or `delete`) of one blob:
 /// a kind-24242 event, base64 in the header.
@@ -122,7 +145,7 @@ pub async fn upload_blob(b: &Bridge, keys: &Keys, blob: Vec<u8>) -> Result<Strin
             .put(&endpoint)
             .header("Authorization", blossom_auth(keys, "upload", &x)?)
             .header("Content-Type", "application/octet-stream")
-            .timeout(Duration::from_secs(120))
+            .timeout(net::DEFAULT_TIMEOUT + net::at_pace(blob.len()))
             .body(blob.clone())
             .send()
             .await;
@@ -142,22 +165,13 @@ pub async fn upload_blob(b: &Bridge, keys: &Keys, blob: Vec<u8>) -> Result<Strin
     Err(last_err)
 }
 
-/// Encrypt a file the way Armada does, upload it, and describe it as an imeta.
-pub async fn upload_attachment(b: &Bridge, keys: &Keys, plain: &[u8], mime: &str, dim: Option<(u32, u32)>, alt: Option<&str>) -> Result<Imeta> {
+/// Encrypt a file the way Armada does, and upload it. `about` is what else its
+/// `imeta` says of it.
+pub async fn upload_attachment(b: &Bridge, keys: &Keys, plain: &[u8], about: Imeta) -> Result<Imeta> {
     let (blob, key) = media::encrypt(plain);
-    let x = media::sha256_hex(&blob);
+    let (x, ox) = (media::sha256_hex(&blob), media::sha256_hex(plain));
     let url = upload_blob(b, keys, blob).await?;
-    Ok(Imeta {
-        url,
-        mime: Some(mime.to_owned()),
-        x: Some(x),
-        ox: Some(media::sha256_hex(plain)),
-        size: Some(plain.len() as u64),
-        dim,
-        alt: alt.map(str::to_owned),
-        encryption: Some(key),
-        ..Default::default()
-    })
+    Ok(Imeta { url, x: Some(x), ox: Some(ox), size: Some(plain.len() as u64), encryption: Some(key), ..about })
 }
 
 /// Encrypt an image as a Community's icon is and put it on Blossom, as a
@@ -182,13 +196,13 @@ pub async fn picture_mxc(b: &Bridge, picture: &Picture) -> Result<String> {
     // The budget is for the sources the member names; the upload is to our own homeserver.
     let image = tokio::time::timeout(PICTURE_BUDGET, fetch_picture(picture)).await.map_err(|_| anyhow!("fetching a picture took too long"))??;
     let mxc = b.mx.upload(As::BOT, image, &picture.mime, None).await?;
-    lock(&b.copies).put(picture.ox.clone(), mxc.clone());
+    lock(&b.pictures).put(picture.ox.clone(), mxc.clone());
     Ok(mxc)
 }
 
 /// A picture already in the media repository.
 pub fn picture_cached(b: &Bridge, picture: &Picture) -> Option<String> {
-    lock(&b.copies).get(&picture.ox).cloned()
+    lock(&b.pictures).get(&picture.ox).cloned()
 }
 
 /// The sources of a picture tried, and the time they get between them: a member
@@ -218,25 +232,36 @@ async fn fetch_picture(picture: &Picture) -> Result<Vec<u8>> {
 const EMOJI_BUDGET: Duration = Duration::from_secs(10);
 const EMOJI_AT_ONCE: usize = 8;
 const EMOJI_RETRY: Duration = Duration::from_secs(600);
+/// The longest address a custom emoji's image may have, on the web and on Matrix.
+const EMOJI_URL_MAX: usize = 2048;
+const EMOJI_MXC_MAX: usize = 512;
 
-/// Where a custom emoji's image is.
+/// A custom emoji's image as Armada has it.
 enum EmojiImage {
     Sealed(SealedEmoji),
     Plain(String),
 }
 
 impl EmojiImage {
-    /// What its copy is kept by ([`Bridge::copies`]).
-    fn key(&self) -> &str {
+    /// What tells it from any other.
+    fn source(&self) -> &str {
         match self {
             EmojiImage::Sealed(emoji) => &emoji.ox,
             EmojiImage::Plain(url) => url,
         }
     }
 
+    fn tags(&self, code: &str) -> Vec<Vec<String>> {
+        match self {
+            EmojiImage::Sealed(emoji) => emoji.to_tags().into(),
+            EmojiImage::Plain(url) => vec![vec!["emoji".into(), code.to_owned(), url.clone()]],
+        }
+    }
+
+    /// Copies it into the media repository.
     async fn copy(&self, b: &Bridge) -> Result<String> {
         match self {
-            EmojiImage::Plain(url) => rehost_url(b, url).await,
+            EmojiImage::Plain(url) => rehost_url(b, url, EMOJI_BUDGET).await,
             EmojiImage::Sealed(emoji) => {
                 let blob = net::safe_fetch(&emoji.url, EMOJI_IMAGE_READ_MAX as u64, EMOJI_BUDGET).await?;
                 let image = emoji.open(&blob.body).ok_or_else(|| anyhow!("not the emoji"))?;
@@ -246,56 +271,104 @@ impl EmojiImage {
     }
 }
 
-/// The custom emoji `text` names, by shortcode, as images in the media
-/// repository: `tags` say where each is, and how to open one that is encrypted
-/// (CORD-04 §11). One that can't be had stays text.
-pub async fn emoji_images(b: &Arc<Bridge>, tags: &[Vec<String>], text: &str) -> HashMap<String, String> {
+/// The custom emoji of `named`, by shortcode, as images in the media repository:
+/// `tags` say where each is, and how to open one that is encrypted (CORD-04 §11).
+/// One that can't be had stays text.
+pub async fn emoji_images(b: &Arc<Bridge>, patience: &mut Patience, tags: &[Vec<String>], named: &HashSet<&str>) -> HashMap<String, String> {
     let emoji = read_rumor_emoji(tags);
-    let named: HashSet<&str> = shortcodes(text).into_iter().map(|(_, code)| code).collect();
     let sealed = emoji.sealed.into_iter().map(|e| (e.shortcode.clone(), EmojiImage::Sealed(e)));
-    let plain = emoji.plain.into_iter().map(|(code, url)| (code, EmojiImage::Plain(url)));
+    let is_url = |url: &str| url.len() <= EMOJI_URL_MAX && (url.starts_with("https://") || url.starts_with("http://"));
+    let plain = emoji.plain.into_iter().filter(|(_, url)| is_url(url)).map(|(code, url)| (code, EmojiImage::Plain(url)));
+    let wanted: Vec<_> = sealed.chain(plain).filter(|(code, _)| named.contains(code.as_str())).take(EMOJI_PER_MESSAGE_MAX).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    let sources: Vec<&str> = wanted.iter().map(|(_, image)| image.source()).collect();
+    let copies = b.db.emoji_images(&sources).await.unwrap_or_default();
     let mut images = HashMap::new();
     let mut missing = Vec::new();
-    for (code, image) in sealed.chain(plain).filter(|(code, _)| named.contains(code.as_str())).take(EMOJI_PER_MESSAGE_MAX) {
-        let copy = lock(&b.copies).get(image.key()).cloned();
-        let tried = lock(&b.emoji_tried).get(image.key()).copied();
-        if let Some(mxc) = copy {
-            images.insert(code, mxc);
-        } else if tried.is_none_or(|at| at.elapsed() > EMOJI_RETRY) {
-            missing.push((code, image));
+    for (code, image) in wanted {
+        if let Some(mxc) = copies.get(image.source()) {
+            images.insert(code, mxc.clone());
+            continue;
         }
+        // Not only its hash, by which another could have it fail for everyone.
+        let (tags, b) = (image.tags(&code), b.clone());
+        missing.push((tags.concat().join(" "), async move {
+            let mxc = image.copy(&b).await?;
+            b.db.insert_emoji_copy(&mxc, image.source(), &tags).await?;
+            Ok((code, mxc))
+        }));
     }
-    let mut missing = missing.into_iter();
-    let mut copying = JoinSet::new();
-    let copied = async {
-        loop {
-            while copying.len() < EMOJI_AT_ONCE
-                && let Some((code, image)) = missing.next()
-            {
-                let b = b.clone();
-                copying.spawn(async move { copy_emoji(&b, &image).await.map(|mxc| (code, mxc)) });
-            }
-            let Some(done) = copying.join_next().await else { break };
-            images.extend(done.ok().flatten());
-        }
-    };
-    let _ = tokio::time::timeout(EMOJI_BUDGET, copied).await;
+    images.extend(copied(b, patience, missing).await);
     images
 }
 
-async fn copy_emoji(b: &Bridge, image: &EmojiImage) -> Option<String> {
-    // Before asking, so that one cut off when the time is up counts as tried.
-    lock(&b.emoji_tried).put(image.key().to_owned(), Instant::now());
-    match image.copy(b).await {
-        Ok(mxc) => {
-            lock(&b.copies).put(image.key().to_owned(), mxc.clone());
-            Some(mxc)
+/// The tags of a Matrix message's custom emoji, each a shortcode and an image in the
+/// media repository, which is copied to Blossom. One that came from Armada is there
+/// what it was: encrypted, if it was that.
+pub async fn emoji_tags(b: &Arc<Bridge>, patience: &mut Patience, keys: &Keys, mut emoji: Vec<(String, String)>) -> Vec<Vec<String>> {
+    emoji.retain(|(_, mxc)| mxc.len() <= EMOJI_MXC_MAX);
+    if emoji.is_empty() {
+        return vec![];
+    }
+    let mxcs: Vec<&str> = emoji.iter().map(|(_, mxc)| mxc.as_str()).collect();
+    let copies = b.db.emoji_tags(&mxcs).await.unwrap_or_default();
+    let mut found = HashMap::new();
+    let mut missing = Vec::new();
+    for (code, mxc) in &emoji {
+        if let Some(tags) = copies.get(mxc) {
+            found.insert(mxc.clone(), tags.clone());
+            continue;
         }
-        Err(e) => {
-            tracing::debug!(emoji = %image.key(), error = %format!("{e:#}"), "custom emoji not bridged");
-            None
+        let (code, mxc, keys, b) = (code.clone(), mxc.clone(), keys.clone(), b.clone());
+        missing.push((mxc.clone(), async move {
+            let (image, _) = image(b.mx.download(&mxc, IMAGE_MAX, EMOJI_BUDGET).await?)?;
+            let copy = EmojiImage::Plain(upload_blob(&b, &keys, image).await?);
+            let tags = copy.tags(&code);
+            b.db.insert_emoji_copy(&mxc, copy.source(), &tags).await?;
+            Ok((mxc, tags))
+        }));
+    }
+    found.extend(copied(b, patience, missing).await);
+    let mut out: Vec<Vec<String>> = vec![];
+    for (code, mxc) in emoji {
+        for mut tag in found.get(&mxc).cloned().unwrap_or_default() {
+            if tag.first().is_some_and(|name| name == "emoji") && tag.len() > 1 {
+                tag[1].clone_from(&code);
+            }
+            if !out.contains(&tag) {
+                out.push(tag);
+            }
         }
     }
+    out
+}
+
+/// What comes of `work`, a few at a time and for as long as there is patience for.
+/// Each has a name by which it is known when it fails, and isn't tried again soon.
+async fn copied<T: Send + 'static>(b: &Bridge, patience: &mut Patience, work: Vec<(String, impl Future<Output = Result<T>> + Send + 'static)>) -> Vec<T> {
+    let mut done = Vec::new();
+    let mut work = work.into_iter().filter(|(name, _)| {
+        let tried = lock(&b.emoji_tried).get(name).copied();
+        tried.is_none_or(|at| at.elapsed() > EMOJI_RETRY)
+    });
+    let mut running = JoinSet::new();
+    let all = async {
+        loop {
+            while running.len() < EMOJI_AT_ONCE
+                && let Some((name, copy)) = work.next()
+            {
+                // Before it is, so that one cut off when the time is up counts as tried.
+                lock(&b.emoji_tried).put(name.clone(), Instant::now());
+                running.spawn(async move { copy.await.inspect_err(|e| tracing::debug!(emoji = %name, error = %format!("{e:#}"), "custom emoji not bridged")).ok() });
+            }
+            let Some(copy) = running.join_next().await else { break };
+            done.extend(copy.ok().flatten());
+        }
+    };
+    patience.wait(EMOJI_BUDGET, all).await;
+    done
 }
 
 /// The Matrix msgtype for a MIME type.
@@ -310,7 +383,7 @@ pub fn msgtype(mime: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::blob_hash;
+    use super::{blob_hash, file_name, mime_type};
 
     #[test]
     fn a_blob_url_names_its_hash() {
@@ -318,5 +391,27 @@ mod tests {
         assert_eq!(blob_hash(&format!("https://blossom.example/{h}")), Some(h.clone()));
         assert_eq!(blob_hash(&format!("https://blossom.example/{}.png?x=1", h.to_uppercase())), Some(h));
         assert_eq!(blob_hash("https://blossom.example/not-a-hash.png"), None);
+    }
+
+    #[test]
+    fn a_file_keeps_its_name_unless_it_is_none() {
+        assert_eq!(file_name(Some("a cat.png"), "image/png"), "a cat.png");
+        assert_eq!(file_name(Some("../../etc/\u{0}pass\nwd"), "text/plain"), "_.._etc_passwd");
+        assert_eq!(file_name(Some(&"é".repeat(300)), "text/plain").chars().count(), 200);
+        for none in [None, Some(""), Some(" .. "), Some("\u{0}")] {
+            assert_eq!(file_name(none, "image/jpeg"), "image.jpg", "{none:?}");
+        }
+        assert_eq!(file_name(None, "application/pdf"), "file.pdf");
+        assert_eq!(file_name(None, "image/svg+xml"), "image.svg");
+    }
+
+    #[test]
+    fn a_type_that_is_none_is_not_sent_on() {
+        for (given, mime) in [("image/svg+xml", "image/svg+xml"), ("text/html; charset=utf-8", "text/html"), ("application/vnd.android.package-archive", "application/vnd.android.package-archive")] {
+            assert_eq!(mime_type(Some(given)), mime);
+        }
+        for not in [None, Some(""), Some("image"), Some("image/"), Some("image/png\r\nx: y"), Some("a/b/c")] {
+            assert_eq!(mime_type(not), "application/octet-stream", "{not:?}");
+        }
     }
 }
